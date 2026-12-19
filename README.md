@@ -15,6 +15,22 @@ Mosdns-x 是一个用 Go 编写的高性能 DNS 转发器，支持运行插件�
 
 下载预编译文件、更新日志，详见：[release](https://github.com/pmkol/mosdns-x/releases)
 
+### GeoSite 域名分类
+
+将以下配置合并到主配置的顶层。默认使用当前工作目录的 `geosite.dat`，不自动更新；开启自动更新后默认每 24 小时拉取 MetaCubeX 数据。显式给出 `geox-url.geosite` 或开启自动更新后，首次引用规则且文件缺失时会自动下载。自定义下载源应使用 HTTPS，且由管理员信任。
+
+```yaml
+geosite-path: geosite.dat
+geo-auto-update: true
+geo-update-interval: 24
+```
+
+在 `query_matcher` 的 `args.domain` 或 `response_matcher` 的 `args.cname` 中加入 `"geosite:cn"`，并在原有流程中调用该匹配器。`geosite:分类@属性1@属性2` 要求同时具备两个属性；`geosite:!分类` 反转该项匹配。分类或带属性的结果为空时拒绝加载，更新失败则保留旧规则和旧文件。现有 `provider:` 引用不变。
+
+`data_providers` 中通过 `provider:标签` 引用的文本规则文件也支持单独写 `geosite:分类`、`geosite:分类@属性` 或 `geosite:!分类` 行，并可与现有规则混用。文本规则中 `full:` 为完整域名匹配，`domain:` 或省略前缀为域名及其子域名匹配，`keyword:` 为关键字匹配，`regexp:` 为正则匹配；`provider:标签:属性` 这种 V2 数据文件写法保持原有行为。
+
+要用 Web GUI 查看状态或触发更新，把 `api.http` 设为回环地址（例如 `127.0.0.1:9091`），并为内核与 GUI 设置同一个 `MOSDNS_GEOSITE_TOKEN` 环境变量。仅启用内核定时更新不需要令牌或 HTTP API。
+
 #### 电报社区：
 
 **[Mosdns-x Group](https://t.me/mosdns)**

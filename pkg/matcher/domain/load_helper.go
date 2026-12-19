@@ -22,6 +22,7 @@ package domain
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -153,12 +154,23 @@ func BatchLoadProvider[T any](
 func BatchLoadDomainProvider(
 	e []string,
 	dm *data_provider.DataManager,
+	geoSite *GeoSite,
 ) (*MatcherGroup[struct{}], error) {
 	mg := new(MatcherGroup[struct{}])
 	staticMatcher := NewDomainMixMatcher()
 	mg.Append(staticMatcher)
+	geoMatchers := geoSiteMatcherGroup{source: geoSite}
 	for _, s := range e {
-		if strings.HasPrefix(s, "provider:") {
+		if selector, ok := strings.CutPrefix(s, "geosite:"); ok {
+			if geoSite == nil {
+				return nil, errors.New("geosite is not configured")
+			}
+			matcher, err := geoSite.register(context.Background(), selector)
+			if err != nil {
+				return nil, err
+			}
+			geoMatchers.matchers = append(geoMatchers.matchers, matcher)
+		} else if strings.HasPrefix(s, "provider:") {
 			providerTag := strings.TrimPrefix(s, "provider:")
 			providerTag, v2suffix, _ := strings.Cut(providerTag, ":")
 			provider := dm.GetDataProvider(providerTag)
@@ -172,7 +184,7 @@ func BatchLoadDomainProvider(
 				}
 			} else {
 				parseFunc = func(b []byte) (Matcher[struct{}], error) {
-					return ParseTextDomainFile(b)
+					return parseTextDomainFile(b, geoSite)
 				}
 			}
 			m := NewDynamicMatcher[struct{}](parseFunc)
@@ -189,6 +201,9 @@ func BatchLoadDomainProvider(
 				return nil, fmt.Errorf("failed to load data %s: %w", s, err)
 			}
 		}
+	}
+	if len(geoMatchers.matchers) != 0 {
+		mg.Append(geoMatchers)
 	}
 	return mg, nil
 }
@@ -376,6 +391,44 @@ func ParseTextDomainFile(in []byte) (*MixMatcher[struct{}], error) {
 		return nil, err
 	}
 	return mixMatcher, nil
+}
+
+func parseTextDomainFile(in []byte, geoSite *GeoSite) (Matcher[struct{}], error) {
+	mixMatcher := NewDomainMixMatcher()
+	geoMatchers := geoSiteMatcherGroup{source: geoSite}
+	scanner := bufio.NewScanner(bytes.NewReader(in))
+	lineCounter := 0
+	for scanner.Scan() {
+		lineCounter++
+		line := strings.TrimSpace(utils.RemoveComment(scanner.Text(), "#"))
+		if line == "" {
+			continue
+		}
+		if selector, ok := strings.CutPrefix(line, "geosite:"); ok {
+			if geoSite == nil {
+				return nil, fmt.Errorf("line %d: geosite is not configured", lineCounter)
+			}
+			matcher, err := geoSite.register(context.Background(), selector)
+			if err != nil {
+				return nil, fmt.Errorf("line %d: %w", lineCounter, err)
+			}
+			geoMatchers.matchers = append(geoMatchers.matchers, matcher)
+			continue
+		}
+		if err := Load[struct{}](mixMatcher, line, nil); err != nil {
+			return nil, fmt.Errorf("line %d: %v", lineCounter, err)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	if len(geoMatchers.matchers) == 0 {
+		return mixMatcher, nil
+	}
+	group := new(MatcherGroup[struct{}])
+	group.Append(mixMatcher)
+	group.Append(geoMatchers)
+	return group, nil
 }
 
 // NewDomainMixMatcher is a helper function for BatchLoadDomainProvider.

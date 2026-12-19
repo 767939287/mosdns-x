@@ -114,6 +114,7 @@ func newQueryMatcher(bp *coremain.BP, args *Args) (m *queryMatcher, err error) {
 		mg, err := domain.BatchLoadDomainProvider(
 			args.Domain,
 			bp.M().GetDataManager(),
+			bp.M().GetGeoSite(),
 		)
 		if err != nil {
 			return nil, err

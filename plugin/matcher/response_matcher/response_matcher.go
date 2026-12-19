@@ -89,6 +89,7 @@ func newResponseMatcher(bp *coremain.BP, args *Args) (m *responseMatcher, err er
 		mg, err := domain.BatchLoadDomainProvider(
 			args.CNAME,
 			bp.M().GetDataManager(),
+			bp.M().GetGeoSite(),
 		)
 		if err != nil {
 			return nil, err

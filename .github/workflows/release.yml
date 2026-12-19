@@ -3,6 +3,9 @@ name: Release mosdns-x
 on:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
 
   build-release:

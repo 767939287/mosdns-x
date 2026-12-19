@@ -36,6 +36,7 @@ import (
 	"github.com/pmkol/mosdns-x/mlog"
 	"github.com/pmkol/mosdns-x/pkg/data_provider"
 	"github.com/pmkol/mosdns-x/pkg/executable_seq"
+	"github.com/pmkol/mosdns-x/pkg/matcher/domain"
 	"github.com/pmkol/mosdns-x/pkg/safe_close"
 )
 
@@ -44,6 +45,7 @@ type Mosdns struct {
 
 	// Data
 	dataManager *data_provider.DataManager
+	geoSite     *domain.GeoSite
 
 	// Plugins
 	execs    map[string]executable_seq.Executable
@@ -63,9 +65,20 @@ func RunMosdns(cfg *Config) error {
 		return fmt.Errorf("failed to init logger: %w", err)
 	}
 
+	geoSite, err := domain.NewGeoSite(cfg.GeoSitePath, cfg.GeoxURL.GeoSite, cfg.GeoAutoUpdate)
+	if err != nil {
+		return err
+	}
+	defer geoSite.Close()
+	interval, err := geoSiteInterval(cfg.GeoInterval)
+	if err != nil {
+		return err
+	}
+
 	m := &Mosdns{
 		logger:      lg,
 		dataManager: data_provider.NewDataManager(),
+		geoSite:     geoSite,
 		execs:       make(map[string]executable_seq.Executable),
 		matchers:    make(map[string]executable_seq.Matcher),
 		httpAPIMux:  http.NewServeMux(),
@@ -134,10 +147,18 @@ func RunMosdns(cfg *Config) error {
 	if len(cfg.Servers) == 0 {
 		return errors.New("no server is configured")
 	}
+	if err := m.geoSite.Seal(); err != nil {
+		return fmt.Errorf("save initial geosite data: %w", err)
+	}
+	m.registerGeoSiteAPI(cfg.API.GeoSiteUpdateToken, cfg.GeoAutoUpdate, interval)
 	for i, sc := range cfg.Servers {
 		if err := m.startServers(&sc); err != nil {
 			return fmt.Errorf("failed to start server #%d, %w", i, err)
 		}
+	}
+
+	if cfg.GeoAutoUpdate {
+		m.startGeoSiteUpdates(interval)
 	}
 
 	// Start http api server
@@ -184,6 +205,10 @@ func (m *Mosdns) addPlugin(p Plugin) {
 
 func (m *Mosdns) GetDataManager() *data_provider.DataManager {
 	return m.dataManager
+}
+
+func (m *Mosdns) GetGeoSite() *domain.GeoSite {
+	return m.geoSite
 }
 
 func (m *Mosdns) GetSafeClose() *safe_close.SafeClose {
