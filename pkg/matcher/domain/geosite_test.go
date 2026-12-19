@@ -314,3 +314,26 @@ func TestGeoSiteDownloadRejectsRedirectToLoopback(t *testing.T) {
 		t.Fatalf("redirect result: %v, hits = %d", err, hits.Load())
 	}
 }
+
+func TestParseV2rayDomainFileExtractsSelectedTags(t *testing.T) {
+	data := encodeGeoSite(t, category("CN", "cn.test"), category("ADS", "ad.test"))
+	m, err := ParseV2rayDomainFile(data, ParseV2Suffix("cn")...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	matchesGeoSite(t, m, "cn.test", true)
+	matchesGeoSite(t, m, "ad.test", false)
+
+	m, err = ParseV2rayDomainFile(data, ParseV2Suffix("ads")...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	matchesGeoSite(t, m, "ad.test", true)
+
+	if _, err := ParseV2rayDomainFile(data, ParseV2Suffix("missing")...); err == nil {
+		t.Fatal("missing tag was accepted")
+	}
+	if _, err := ParseV2rayDomainFile([]byte{0xff}, ParseV2Suffix("cn")...); err == nil {
+		t.Fatal("malformed data was accepted")
+	}
+}

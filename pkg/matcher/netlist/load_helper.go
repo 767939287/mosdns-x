@@ -200,11 +200,40 @@ func LoadFromText(l *List, s string) error {
 }
 
 func ParseV2rayIPDat(in []byte, args string) (*List, error) {
-	v, err := LoadGeoIPListFromDAT(in)
+	tags := strings.Split(args, ",")
+	wanted := make(map[string]struct{}, len(tags))
+	for _, tag := range tags {
+		wanted[tag] = struct{}{}
+	}
+	entries := make(map[string]*v2data.GeoIP, len(wanted))
+	err := v2data.WalkGeoEntries(in, func(code string, raw []byte) error {
+		key := strings.ToLower(code)
+		if _, ok := wanted[key]; !ok {
+			return nil
+		}
+		entry := new(v2data.GeoIP)
+		if err := proto.Unmarshal(raw, entry); err != nil {
+			return err
+		}
+		entries[key] = entry
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	return NewV2rayIPDat(v, args)
+
+	l := NewList()
+	for _, tag := range tags {
+		entry := entries[tag]
+		if entry == nil || entry.GetCidr() == nil {
+			return nil, fmt.Errorf("tag %s does not exist", tag)
+		}
+		if err := LoadFromV2CIDR(l, entry.GetCidr()); err != nil {
+			return nil, fmt.Errorf("failed to parse v2 cidr data, %w", err)
+		}
+	}
+	l.Sort()
+	return l, nil
 }
 
 // NewV2rayIPDat builds a List from given v and args.

@@ -31,6 +31,18 @@ geo-update-interval: 24
 
 要用 Web GUI 查看状态或触发更新，把 `api.http` 设为回环地址（例如 `127.0.0.1:9091`），并为内核与 GUI 设置同一个 `MOSDNS_GEOSITE_TOKEN` 环境变量。仅启用内核定时更新不需要令牌或 HTTP API。
 
+### GeoIP 地址分类自动更新
+
+显式设置 `geoip-path` 或 `geox-url.geoip` 后启用 GeoIP 数据管理，默认路径为工作目录的 `geoip.dat`。自动更新与 GeoSite 共用 `geo-auto-update` 和 `geo-update-interval`（默认 24 小时）；启动时文件缺失且配置了下载源或自动更新会先下载再启动。`provider:geoip:cn` 等 V2 数据引用保持不变，`data_providers` 的 `auto_reload` 会重新加载替换后的文件。下载失败、校验失败或中断时保留旧数据和旧文件。
+
+```yaml
+geoip-path: geoip.dat
+geox-url:
+  geoip: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat
+```
+
+`GET /geoip/status` 查看状态，`POST /geoip/update` 触发更新，需要 `api.http` 和 Bearer 令牌（`api.geoip_update_token` 或 `MOSDNS_GEOIP_TOKEN`，未设置时回退到 GeoSite 的令牌配置）。
+
 #### 电报社区：
 
 **[Mosdns-x Group](https://t.me/mosdns)**

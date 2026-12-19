@@ -266,11 +266,38 @@ func LoadFromTextReader[T any](m WriteableMatcher[T], r io.Reader, parseString P
 
 // ParseV2rayDomainFile See NewV2rayDomainDat.
 func ParseV2rayDomainFile(in []byte, filters ...*V2filter) (*MixMatcher[struct{}], error) {
-	v, err := LoadGeoSiteList(in)
+	wanted := make(map[string]struct{}, len(filters))
+	for _, f := range filters {
+		wanted[f.Tag] = struct{}{}
+	}
+	dataTags := make(map[string][]*v2data.Domain, len(wanted))
+	err := v2data.WalkGeoEntries(in, func(code string, raw []byte) error {
+		key := strings.ToLower(code)
+		if _, ok := wanted[key]; !ok {
+			return nil
+		}
+		entry := new(v2data.GeoSite)
+		if err := proto.Unmarshal(raw, entry); err != nil {
+			return err
+		}
+		dataTags[key] = entry.GetDomain()
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	return NewV2rayDomainDat(v, filters...)
+
+	m := NewMixMatcher[struct{}]()
+	for _, f := range filters {
+		domains := dataTags[f.Tag]
+		if domains == nil {
+			return nil, fmt.Errorf("tag %s does not exist", f.Tag)
+		}
+		if _, err := BuildDomainMatcher(domains, f.Attrs, m); err != nil {
+			return nil, fmt.Errorf("failed to load tag %s, %w", f.Tag, err)
+		}
+	}
+	return m, nil
 }
 
 type V2filter struct {

@@ -22,6 +22,7 @@ package data_provider
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -167,7 +168,10 @@ func (ds *DataProvider) startFsWatcher() error {
 	if err != nil {
 		return err
 	}
-	if err := w.Add(ds.file); err != nil {
+	dir := filepath.Dir(ds.file)
+	name := filepath.Base(ds.file)
+	if err := w.Add(dir); err != nil {
+		w.Close()
 		return err
 	}
 
@@ -175,80 +179,73 @@ func (ds *DataProvider) startFsWatcher() error {
 		defer w.Close()
 
 		var delayReloadTimer *time.Timer
+		var delayReloadC <-chan time.Time
+		stopTimer := func() {
+			if delayReloadTimer != nil {
+				delayReloadTimer.Stop()
+				delayReloadTimer = nil
+			}
+			delayReloadC = nil
+		}
 		for {
 			select {
 			case e, ok := <-w.Events:
 				if !ok {
-					if delayReloadTimer != nil {
-						delayReloadTimer.Stop()
-						delayReloadTimer = nil
-					}
+					stopTimer()
 					return
+				}
+				if filepath.Base(e.Name) != name {
+					continue
 				}
 				ds.logger.Info(
 					"fs event",
 					zap.Stringer("event", e.Op),
 					zap.String("file", e.Name),
 				)
-
-				if delayReloadTimer != nil {
-					delayReloadTimer.Reset(time.Second)
+				if delayReloadTimer == nil {
+					delayReloadTimer = time.NewTimer(time.Second)
 				} else {
-					delayReloadTimer = time.AfterFunc(time.Second, func() {
-						if hasOp(e, fsnotify.Remove) {
-							_ = w.Remove(ds.file)
-							if err := w.Add(ds.file); err != nil {
-								ds.logger.Error(
-									"failed to re-watch file, auto reload may not work anymore",
-									zap.String("file", ds.file),
-									zap.Error(err),
-								)
-							}
+					if !delayReloadTimer.Stop() {
+						select {
+						case <-delayReloadTimer.C:
+						default:
 						}
-
-						ds.logger.Info(
-							"reloading file",
-							zap.String("file", ds.file),
-						)
-						if v, err := ds.loadFromDisk(); err != nil {
-							ds.logger.Error(
-								"failed to reload file",
-								zap.String("file", ds.file),
-								zap.Error(err),
-							)
-						} else {
-							ds.logger.Info(
-								"file reloaded",
-								zap.String("file", ds.file),
-							)
-							ds.pushData(v)
-						}
-
-						delayReloadTimer = nil
-					})
+					}
+					delayReloadTimer.Reset(time.Second)
 				}
+				delayReloadC = delayReloadTimer.C
 
 			case err, ok := <-w.Errors:
-				if delayReloadTimer != nil {
-					delayReloadTimer.Stop()
-					delayReloadTimer = nil
-				}
+				stopTimer()
 				if !ok {
 					return
 				}
 				ds.logger.Error("fs notify error", zap.Error(err))
-			case <-ds.sc.ReceiveCloseSignal():
-				if delayReloadTimer != nil {
-					delayReloadTimer.Stop()
-					delayReloadTimer = nil
+			case <-delayReloadC:
+				delayReloadTimer = nil
+				delayReloadC = nil
+				ds.logger.Info(
+					"reloading file",
+					zap.String("file", ds.file),
+				)
+				if v, err := ds.loadFromDisk(); err != nil {
+					ds.logger.Error(
+						"failed to reload file",
+						zap.String("file", ds.file),
+						zap.Error(err),
+					)
+				} else {
+					ds.logger.Info(
+						"file reloaded",
+						zap.String("file", ds.file),
+					)
+					ds.pushData(v)
 				}
+			case <-ds.sc.ReceiveCloseSignal():
+				stopTimer()
 				return
 			}
 		}
 	}()
 	return nil
-}
-
-func hasOp(e fsnotify.Event, op fsnotify.Op) bool {
-	return e.Op&op == op
 }

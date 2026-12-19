@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/pmkol/mosdns-x/pkg/matcher/v2data"
 )
 
@@ -25,18 +27,18 @@ const maxGeoSiteSize = 64 << 20
 var ErrGeoSiteUpdateInProgress = errors.New("a geosite update is already in progress")
 
 type GeoSite struct {
-	path, source string
-	bootstrap    bool
-	mu           sync.Mutex
-	initialData  map[string][]*v2data.Domain
-	initialBytes []byte
-	initial      map[string]*MixMatcher[struct{}]
-	closed       bool
-	current      atomic.Pointer[geoSiteSnapshot]
+	path, source   string
+	bootstrap      bool
+	mu             sync.Mutex
+	initialEntries map[string][]byte
+	initialBytes   []byte
+	initial        map[string]*MixMatcher[struct{}]
+	closed         bool
+	current        atomic.Pointer[geoSiteSnapshot]
 }
 
 type geoSiteSnapshot struct {
-	data        map[string][]*v2data.Domain
+	entries     map[string][]byte
 	matchers    map[string]*MixMatcher[struct{}]
 	lastSuccess *time.Time
 	lastError   string
@@ -70,7 +72,7 @@ func normalizeGeoSiteSelector(selector string) (key string, negate bool) {
 	return strings.Join(parts, "@"), negate
 }
 
-func (g *GeoSite) loadData(ctx context.Context) (map[string][]*v2data.Domain, []byte, error) {
+func (g *GeoSite) loadData(ctx context.Context) (map[string][]byte, []byte, error) {
 	f, err := os.Open(g.path)
 	if err == nil {
 		b, readErr := readGeoSite(f)
@@ -78,11 +80,11 @@ func (g *GeoSite) loadData(ctx context.Context) (map[string][]*v2data.Domain, []
 		if readErr != nil {
 			return nil, nil, fmt.Errorf("load geosite %s: %w", g.path, readErr)
 		}
-		data, decodeErr := indexGeoSite(b)
+		entries, decodeErr := indexGeoSite(b)
 		if decodeErr != nil {
 			return nil, nil, fmt.Errorf("decode geosite %s: %w", g.path, decodeErr)
 		}
-		return data, nil, nil
+		return entries, nil, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) || !g.bootstrap {
 		return nil, nil, fmt.Errorf("load geosite %s: %w", g.path, err)
@@ -91,11 +93,11 @@ func (g *GeoSite) loadData(ctx context.Context) (map[string][]*v2data.Domain, []
 	if err != nil {
 		return nil, nil, fmt.Errorf("load geosite %s: %w", g.path, err)
 	}
-	data, err := indexGeoSite(b)
+	entries, err := indexGeoSite(b)
 	if err != nil {
 		return nil, nil, fmt.Errorf("decode geosite %s: %w", g.path, err)
 	}
-	return data, b, nil
+	return entries, b, nil
 }
 
 func (g *GeoSite) register(ctx context.Context, selector string) (geoSiteMatcher, error) {
@@ -107,16 +109,16 @@ func (g *GeoSite) register(ctx context.Context, selector string) (geoSiteMatcher
 	}
 	if snapshot := g.current.Load(); snapshot != nil {
 		if _, ok := snapshot.matchers[key]; !ok {
-			data := snapshot.data
+			entries := snapshot.entries
 			var downloaded []byte
-			if data == nil {
+			if entries == nil {
 				var err error
-				data, downloaded, err = g.loadData(ctx)
+				entries, downloaded, err = g.loadData(ctx)
 				if err != nil {
 					return geoSiteMatcher{}, err
 				}
 			}
-			matcher, err := compileGeoSite(data, key)
+			matcher, err := compileGeoSite(entries, key)
 			if err != nil {
 				return geoSiteMatcher{}, err
 			}
@@ -133,20 +135,20 @@ func (g *GeoSite) register(ctx context.Context, selector string) (geoSiteMatcher
 				matchers[k] = matcher
 			}
 			matchers[key] = matcher
-			g.current.Store(&geoSiteSnapshot{data: data, matchers: matchers, lastSuccess: lastSuccess, lastError: lastError})
+			g.current.Store(&geoSiteSnapshot{entries: entries, matchers: matchers, lastSuccess: lastSuccess, lastError: lastError})
 		}
 		return geoSiteMatcher{key: key, negate: negate}, nil
 	}
-	if g.initialData == nil {
-		data, downloaded, err := g.loadData(ctx)
+	if g.initialEntries == nil {
+		entries, downloaded, err := g.loadData(ctx)
 		if err != nil {
 			return geoSiteMatcher{}, err
 		}
-		g.initialData = data
+		g.initialEntries = entries
 		g.initialBytes = downloaded
 	}
 	if _, ok := g.initial[key]; !ok {
-		matcher, err := compileGeoSite(g.initialData, key)
+		matcher, err := compileGeoSite(g.initialEntries, key)
 		if err != nil {
 			return geoSiteMatcher{}, err
 		}
@@ -161,7 +163,7 @@ func (g *GeoSite) Seal() error {
 	if g.closed {
 		return errors.New("geosite updater is closed")
 	}
-	snapshot := &geoSiteSnapshot{data: g.initialData, matchers: g.initial}
+	snapshot := &geoSiteSnapshot{entries: g.initialEntries, matchers: g.initial}
 	if g.initialBytes != nil {
 		if err := g.persist(g.initialBytes); err != nil {
 			return err
@@ -170,7 +172,7 @@ func (g *GeoSite) Seal() error {
 		snapshot.lastSuccess = &now
 	}
 	g.current.Store(snapshot)
-	g.initialData, g.initialBytes, g.initial = nil, nil, nil
+	g.initialEntries, g.initialBytes, g.initial = nil, nil, nil
 	return nil
 }
 
@@ -205,7 +207,7 @@ func (g *GeoSite) Update(ctx context.Context) (err error) {
 	defer func() {
 		if err != nil {
 			g.current.Store(&geoSiteSnapshot{
-				data:        previous.data,
+				entries:     previous.entries,
 				matchers:    previous.matchers,
 				lastSuccess: previous.lastSuccess,
 				lastError:   err.Error(),
@@ -216,13 +218,13 @@ func (g *GeoSite) Update(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	data, err := indexGeoSite(b)
+	entries, err := indexGeoSite(b)
 	if err != nil {
 		return err
 	}
 	matchers := make(map[string]*MixMatcher[struct{}], len(previous.matchers))
 	for key := range previous.matchers {
-		matcher, err := compileGeoSite(data, key)
+		matcher, err := compileGeoSite(entries, key)
 		if err != nil {
 			return err
 		}
@@ -235,7 +237,7 @@ func (g *GeoSite) Update(ctx context.Context) (err error) {
 		return err
 	}
 	now := time.Now().UTC()
-	g.current.Store(&geoSiteSnapshot{data: data, matchers: matchers, lastSuccess: &now})
+	g.current.Store(&geoSiteSnapshot{entries: entries, matchers: matchers, lastSuccess: &now})
 	return nil
 }
 
@@ -319,28 +321,31 @@ func (g *GeoSite) persist(b []byte) error {
 	return os.Rename(f.Name(), g.path)
 }
 
-func indexGeoSite(b []byte) (map[string][]*v2data.Domain, error) {
-	list, err := LoadGeoSiteList(b)
+func indexGeoSite(b []byte) (map[string][]byte, error) {
+	entries := make(map[string][]byte)
+	err := v2data.WalkGeoEntries(b, func(code string, raw []byte) error {
+		key := strings.ToLower(code)
+		if key == "" {
+			return fmt.Errorf("invalid or duplicate geosite category %q", key)
+		}
+		if _, exists := entries[key]; exists {
+			return fmt.Errorf("invalid or duplicate geosite category %q", key)
+		}
+		entries[key] = raw
+		return nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("decode geosite: %w", err)
 	}
-	if len(list.GetEntry()) == 0 {
+	if len(entries) == 0 {
 		return nil, errors.New("geosite contains no categories")
 	}
-	data := make(map[string][]*v2data.Domain, len(list.GetEntry()))
-	for _, entry := range list.GetEntry() {
-		key := strings.ToLower(entry.GetCountryCode())
-		if _, exists := data[key]; key == "" || exists {
-			return nil, fmt.Errorf("invalid or duplicate geosite category %q", key)
-		}
-		data[key] = entry.GetDomain()
-	}
-	return data, nil
+	return entries, nil
 }
 
-func compileGeoSite(data map[string][]*v2data.Domain, selector string) (*MixMatcher[struct{}], error) {
+func compileGeoSite(entries map[string][]byte, selector string) (*MixMatcher[struct{}], error) {
 	parts := strings.Split(selector, "@")
-	domains, exists := data[parts[0]]
+	entryBytes, exists := entries[parts[0]]
 	if !exists {
 		return nil, fmt.Errorf("geosite category %q does not exist", parts[0])
 	}
@@ -350,6 +355,13 @@ func compileGeoSite(data map[string][]*v2data.Domain, selector string) (*MixMatc
 				return nil, fmt.Errorf("empty attribute in geosite:%s", selector)
 			}
 		}
+	}
+	entry := new(v2data.GeoSite)
+	if err := proto.Unmarshal(entryBytes, entry); err != nil {
+		return nil, fmt.Errorf("geosite:%s: %w", selector, err)
+	}
+	domains := entry.GetDomain()
+	if len(parts) > 1 {
 		selected := make([]*v2data.Domain, 0, len(domains))
 		for _, d := range domains {
 			if hasGeoSiteAttrs(d, parts[1:]) {

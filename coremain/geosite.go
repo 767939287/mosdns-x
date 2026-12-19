@@ -16,7 +16,7 @@ import (
 	"github.com/pmkol/mosdns-x/pkg/matcher/domain"
 )
 
-func geoSiteInterval(hours int) (time.Duration, error) {
+func geoUpdateInterval(hours int) (time.Duration, error) {
 	if hours == 0 {
 		hours = 24
 	}

@@ -33,6 +33,7 @@ type Config struct {
 	Servers       []ServerConfig                     `yaml:"servers"`
 	API           APIConfig                          `yaml:"api"`
 	GeoSitePath   string                             `yaml:"geosite-path"`
+	GeoIPPath     string                             `yaml:"geoip-path"`
 	GeoAutoUpdate bool                               `yaml:"geo-auto-update"`
 	GeoInterval   int                                `yaml:"geo-update-interval"`
 	GeoxURL       GeoxURLConfig                      `yaml:"geox-url"`
@@ -94,10 +95,12 @@ type ServerListenerConfig struct {
 type APIConfig struct {
 	HTTP               string `yaml:"http"`
 	GeoSiteUpdateToken string `yaml:"geosite_update_token"`
+	GeoIPUpdateToken   string `yaml:"geoip_update_token"`
 }
 
 type GeoxURLConfig struct {
 	GeoSite string `yaml:"geosite"`
+	GeoIP   string `yaml:"geoip"`
 }
 
 type SecurityConfig struct {
