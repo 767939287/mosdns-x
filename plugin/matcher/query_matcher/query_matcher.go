@@ -69,6 +69,7 @@ type Args struct {
 	Domain   []string `yaml:"domain"`
 	QType    []int    `yaml:"qtype"`
 	QClass   []int    `yaml:"qclass"`
+	RuleSet  []string `yaml:"rule_set"`
 	// TODO: Add PTR matcher.
 }
 
@@ -122,6 +123,13 @@ func newQueryMatcher(bp *coremain.BP, args *Args) (m *queryMatcher, err error) {
 		m.matcherGroup = append(m.matcherGroup, msg_matcher.NewQNameMatcher(mg))
 		m.closer = append(m.closer, mg)
 		bp.L().Info("domain matcher loaded", zap.Int("length", mg.Len()))
+	}
+	if len(args.RuleSet) > 0 {
+		matcher, err := bp.M().NewRuleSetMatcher(args.RuleSet, false)
+		if err != nil {
+			return nil, err
+		}
+		m.matcherGroup = append(m.matcherGroup, matcher)
 	}
 	if len(args.QType) > 0 {
 		elemMatcher := elem.NewIntMatcher(args.QType)

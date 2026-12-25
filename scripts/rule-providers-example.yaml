@@ -1,0 +1,50 @@
+rule-providers:
+  dns_block:
+    type: inline
+    behavior: classical
+    format: yaml
+    payload:
+      - DOMAIN-SUFFIX,blocked.test
+      - DOMAIN,exact.test
+  unsafe_answers:
+    type: inline
+    behavior: ipcidr
+    payload:
+      - 192.0.2.0/24
+      - 2001:db8::/32
+
+plugins:
+  - tag: blocked_query
+    type: query_matcher
+    args:
+      rule_set: [dns_block]
+  - tag: blocked_answer
+    type: response_matcher
+    args:
+      rule_set: [unsafe_answers]
+  - tag: upstream
+    type: fast_forward
+    args:
+      upstream:
+        - addr: https://dns.google/dns-query
+  - tag: main
+    type: sequence
+    args:
+      exec:
+        - if: blocked_query
+          exec:
+            - _new_nxdomain_response
+            - _return
+        - upstream
+        - if: blocked_answer
+          exec:
+            - _new_servfail_response
+            - _return
+
+servers:
+  - exec: main
+    listeners:
+      - protocol: udp
+        addr: 127.0.0.1:15353
+      - protocol: tcp
+        addr: 127.0.0.1:15353

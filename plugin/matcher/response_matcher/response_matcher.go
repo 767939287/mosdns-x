@@ -48,9 +48,10 @@ func init() {
 var _ coremain.MatcherPlugin = (*responseMatcher)(nil)
 
 type Args struct {
-	RCode []int    `yaml:"rcode"`
-	IP    []string `yaml:"ip"`
-	CNAME []string `yaml:"cname"`
+	RCode   []int    `yaml:"rcode"`
+	IP      []string `yaml:"ip"`
+	CNAME   []string `yaml:"cname"`
+	RuleSet []string `yaml:"rule_set"`
 }
 
 type responseMatcher struct {
@@ -109,6 +110,13 @@ func newResponseMatcher(bp *coremain.BP, args *Args) (m *responseMatcher, err er
 		bp.L().Info("ip matcher loaded", zap.Int("length", l.Len()))
 	}
 
+	if len(args.RuleSet) > 0 {
+		matcher, err := bp.M().NewRuleSetMatcher(args.RuleSet, true)
+		if err != nil {
+			return nil, err
+		}
+		m.matcherGroup = append(m.matcherGroup, matcher)
+	}
 	return m, nil
 }
 

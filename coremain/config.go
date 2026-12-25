@@ -22,6 +22,7 @@ package coremain
 import (
 	"github.com/pmkol/mosdns-x/mlog"
 	"github.com/pmkol/mosdns-x/pkg/data_provider"
+	"github.com/pmkol/mosdns-x/pkg/rule_provider"
 	"github.com/pmkol/mosdns-x/pkg/utils"
 )
 
@@ -29,6 +30,7 @@ type Config struct {
 	Log           mlog.LogConfig                     `yaml:"log"`
 	Include       []string                           `yaml:"include"`
 	DataProviders []data_provider.DataProviderConfig `yaml:"data_providers"`
+	RuleProviders map[string]rule_provider.Config    `yaml:"rule-providers"`
 	Plugins       []PluginConfig                     `yaml:"plugins"`
 	Servers       []ServerConfig                     `yaml:"servers"`
 	API           APIConfig                          `yaml:"api"`

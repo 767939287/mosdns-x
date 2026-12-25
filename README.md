@@ -43,6 +43,55 @@ geox-url:
 
 `GET /geoip/status` 查看状态，`POST /geoip/update` 触发更新，需要 `api.http` 和 Bearer 令牌（`api.geoip_update_token` 或 `MOSDNS_GEOIP_TOKEN`，未设置时回退到 GeoSite 的令牌配置）。
 
+### DNS 规则集合（mihomo rule-providers）
+
+支持顶层 `rule-providers`，原有 `data_providers` 和 `provider:` 引用保持不变。规则集合在 `query_matcher` 或 `response_matcher` 中通过 `args.rule_set: [集合名]` 引用，不使用 mihomo 的代理策略和顶层 `rules`。同一 `rule_set` 列表内任意集合命中即可；与匹配器的其他条件之间仍为 AND。
+
+```yaml
+rule-providers:
+  google:
+    type: inline
+    behavior: classical
+    format: yaml
+    payload:
+      - DOMAIN-SUFFIX,google.com
+      - DOMAIN-SUFFIX,googleapis.com
+
+plugins:
+  - tag: google_query
+    type: query_matcher
+    args:
+      rule_set: [google]
+```
+
+`query_matcher` 使用查询域名及客户端 IP，不额外解析 IP；`response_matcher` 使用 Answer 中的 CNAME 目标、A/AAAA 地址及客户端 IP，没有响应时不匹配。完整 DNS 流程示例见 `scripts/rule-providers-example.yaml`。
+
+规则来源支持 `type: http`（`url`、`path`、`interval`、`header`）、`type: file`（`path`）和 `type: inline`（`payload`）。`interval` 单位为秒，0 表示不定时更新；file 来源设置正数也会轮询重载。HTTP 来源启动时尝试下载，失败时使用有效缓存；后续下载或解析失败保留旧规则和旧缓存，成功后原子替换，无需重启。省略 HTTP `path` 时使用 `rules/<URL 的 SHA-256>`，路径限制在 `-d` 工作目录内，启动时拒绝符号链接路径；不同集合不能共用缓存文件。集合名称不区分大小写。
+
+- `behavior: domain`：支持精确域名、`+.example.com`（含本域及任意层子域）、`*.example.com`（一层子域）和 `.example.com`（仅子域）。
+- `behavior: ipcidr`：支持 IPv4/IPv6 CIDR。
+- `behavior: classical`：仅支持 DNS 能判断的 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`MATCH`。IP 规则可带 `no-resolve`，不会为此发起额外 DNS 查询；其他规则、代理策略参数会报错。正则使用 Go RE2，不支持回溯引用或前后向断言。
+- `format: yaml`（默认）读取 `payload: [规则...]`；`format: text` 每行一条规则；`format: mrs` 读取 mihomo MRS v1，仅支持 domain/ipcidr，并保留紧凑域名树/IP 区间，不展开全部字符串。
+- `path-in-bundle` 支持从 ZIP/tar.gz 中读取指定普通文件，不将归档解压到磁盘。ZIP 限制为不含注释的普通单卷归档，不支持 ZIP64；目录元数据不超过 4 MiB，归档最多 10,000 个成员。
+- `size-limit` 单位为字节。与 mihomo 的 0 无限制不同，本实现 0 使用 64 MiB 安全上限；原始下载及解压后数据均受限。解析器另有 128 MiB 总上限，YAML 最多 8 MiB，大型集合建议使用 text/MRS；最多 200 万条规则，单条最长 4 KiB。
+- `proxy` 省略或 `DIRECT` 时直连；也可指定 HTTP(S)/SOCKS5 代理 URL，仅用于规则下载，不支持 mihomo 代理组名称。
+
+HTTP 集合示例（URL 由管理员替换为实际可信规则源）：
+
+```yaml
+rule-providers:
+  remote_domains:
+    type: http
+    url: https://example.invalid/domains.yaml
+    path: rules/domains.yaml
+    interval: 86400
+    behavior: domain
+    format: yaml
+    size-limit: 67108864
+    header:
+      User-Agent: [mosdns-x]
+```
+
 #### 电报社区：
 
 **[Mosdns-x Group](https://t.me/mosdns)**

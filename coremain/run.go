@@ -22,6 +22,7 @@ package coremain
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -138,6 +139,15 @@ func loadConfig(filePath string) (*Config, string, error) {
 	if err := v.ReadInConfig(); err != nil {
 		return nil, "", fmt.Errorf("failed to read config: %w", err)
 	}
+	if ext := strings.ToLower(filepath.Ext(v.ConfigFileUsed())); ext == ".yaml" || ext == ".yml" || ext == ".json" {
+		data, err := os.ReadFile(v.ConfigFileUsed())
+		if err != nil {
+			return nil, "", err
+		}
+		if err := validateRuleProviderNames(data); err != nil {
+			return nil, "", err
+		}
+	}
 
 	decoderOpt := func(cfg *mapstructure.DecoderConfig) {
 		cfg.ErrorUnused = true
@@ -170,11 +180,17 @@ func mergeInclude(cfg *Config, depth int, paths []string) error {
 			return err
 		}
 
+		if err := mergeRuleProviders(includedCfg, subCfg); err != nil {
+			return err
+		}
 		includedCfg.DataProviders = append(includedCfg.DataProviders, subCfg.DataProviders...)
 		includedCfg.Plugins = append(includedCfg.Plugins, subCfg.Plugins...)
 		includedCfg.Servers = append(includedCfg.Servers, subCfg.Servers...)
 	}
 
+	if err := mergeRuleProviders(cfg, includedCfg); err != nil {
+		return err
+	}
 	cfg.DataProviders = append(includedCfg.DataProviders, cfg.DataProviders...)
 	cfg.Plugins = append(includedCfg.Plugins, cfg.Plugins...)
 	cfg.Servers = append(includedCfg.Servers, cfg.Servers...)

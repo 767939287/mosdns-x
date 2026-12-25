@@ -38,6 +38,7 @@ import (
 	"github.com/pmkol/mosdns-x/pkg/executable_seq"
 	"github.com/pmkol/mosdns-x/pkg/matcher/domain"
 	"github.com/pmkol/mosdns-x/pkg/matcher/netlist"
+	"github.com/pmkol/mosdns-x/pkg/rule_provider"
 	"github.com/pmkol/mosdns-x/pkg/safe_close"
 )
 
@@ -45,9 +46,10 @@ type Mosdns struct {
 	logger *zap.Logger
 
 	// Data
-	dataManager *data_provider.DataManager
-	geoSite     *domain.GeoSite
-	geoIP       *netlist.GeoIP
+	dataManager   *data_provider.DataManager
+	geoSite       *domain.GeoSite
+	geoIP         *netlist.GeoIP
+	ruleProviders *rule_provider.Manager
 
 	// Plugins
 	execs    map[string]executable_seq.Executable
@@ -121,6 +123,17 @@ func RunMosdns(cfg *Config) error {
 		}
 		m.dataManager.AddDataProvider(dpc.Tag, dp)
 	}
+
+	for name := range cfg.RuleProviders {
+		if _, exists := dupTag[name]; exists {
+			return fmt.Errorf("rule provider %s conflicts with data provider", name)
+		}
+	}
+	m.ruleProviders, err = rule_provider.NewManager(lg, cfg.RuleProviders)
+	if err != nil {
+		return fmt.Errorf("failed to init rule providers: %w", err)
+	}
+	defer m.ruleProviders.Close()
 
 	// Init preset plugins
 	for tag, f := range LoadNewPersetPluginFuncs() {
