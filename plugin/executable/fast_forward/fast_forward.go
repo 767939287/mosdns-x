@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"strings"
 	"time"
 
@@ -40,6 +41,8 @@ import (
 
 const PluginType = "fast_forward"
 
+const defaultPrimaryTimeout = time.Second
+
 func init() {
 	coremain.RegNewPluginFunc(PluginType, Init, func() interface{} { return new(Args) })
 }
@@ -51,12 +54,16 @@ type fastForward struct {
 	args *Args
 
 	upstreamWrappers []bundled_upstream.Upstream
+	fallbackWrappers []bundled_upstream.Upstream
 	upstreamsCloser  []io.Closer
+	primaryTimeout   time.Duration
 }
 
 type Args struct {
-	Upstream []*UpstreamConfig `yaml:"upstream"`
-	CA       []string          `yaml:"ca"`
+	Upstream         []*UpstreamConfig `yaml:"upstream"`
+	FallbackUpstream []*UpstreamConfig `yaml:"fallback_upstream"`
+	PrimaryTimeout   int               `yaml:"primary_timeout"` // milliseconds
+	CA               []string          `yaml:"ca"`
 }
 
 type UpstreamConfig struct {
@@ -87,8 +94,12 @@ func newFastForward(bp *coremain.BP, args *Args) (*fastForward, error) {
 	}
 
 	f := &fastForward{
-		BP:   bp,
-		args: args,
+		BP:             bp,
+		args:           args,
+		primaryTimeout: time.Duration(args.PrimaryTimeout) * time.Millisecond,
+	}
+	if len(args.FallbackUpstream) > 0 && f.primaryTimeout <= 0 {
+		f.primaryTimeout = defaultPrimaryTimeout
 	}
 
 	// rootCAs
@@ -101,17 +112,31 @@ func newFastForward(bp *coremain.BP, args *Args) (*fastForward, error) {
 		}
 	}
 
-	for i, c := range args.Upstream {
+	if err := f.initUpstreams(args.Upstream, &f.upstreamWrappers, rootCAs, true); err != nil {
+		f.closeUpstreams()
+		return nil, err
+	}
+	if err := f.initUpstreams(args.FallbackUpstream, &f.fallbackWrappers, rootCAs, false); err != nil {
+		f.closeUpstreams()
+		return nil, err
+	}
+
+	return f, nil
+}
+
+func (f *fastForward) initUpstreams(cfgs []*UpstreamConfig, dst *[]bundled_upstream.Upstream, rootCAs *x509.CertPool, firstTrusted bool) error {
+	for i, c := range cfgs {
 		if len(c.Addr) == 0 {
-			return nil, errors.New("missing server addr")
+			return errors.New("missing server addr")
 		}
 
 		if strings.HasPrefix(c.Addr, "udpme://") {
 			u := newUDPME(c.Addr[8:], c.Trusted)
-			f.upstreamWrappers = append(f.upstreamWrappers, u)
-			if i == 0 {
+			u.displayAddr = sanitizeUpstreamAddr(c.Addr)
+			if firstTrusted && i == 0 {
 				u.trusted = true
 			}
+			*dst = append(*dst, u)
 			continue
 		}
 
@@ -130,29 +155,28 @@ func newFastForward(bp *coremain.BP, args *Args) (*fastForward, error) {
 			RootCAs:        rootCAs,
 			KernelTX:       c.KernelTX,
 			KernelRX:       c.KernelRX,
-			Logger:         bp.L(),
+			Logger:         f.BP.L(),
 		}
 
 		u, err := upstream.NewUpstream(c.Addr, opt)
 		if err != nil {
-			return nil, fmt.Errorf("failed to init upstream: %w", err)
+			return fmt.Errorf("failed to init upstream: %w", err)
 		}
 
 		w := &upstreamWrapper{
-			address: c.Addr,
+			address: sanitizeUpstreamAddr(c.Addr),
 			trusted: c.Trusted,
 			u:       u,
 		}
 
-		if i == 0 { // Set first upstream as trusted upstream.
+		if firstTrusted && i == 0 { // Set first primary upstream as trusted upstream.
 			w.trusted = true
 		}
 
-		f.upstreamWrappers = append(f.upstreamWrappers, w)
+		*dst = append(*dst, w)
 		f.upstreamsCloser = append(f.upstreamsCloser, u)
 	}
-
-	return f, nil
+	return nil
 }
 
 type upstreamWrapper struct {
@@ -174,6 +198,46 @@ func (u *upstreamWrapper) Trusted() bool {
 	return u.trusted
 }
 
+// sanitizeUpstreamAddr returns only scheme://host, dropping userinfo, path and query.
+func sanitizeUpstreamAddr(addr string) string {
+	if !strings.Contains(addr, "://") {
+		addr = "udp://" + addr
+	}
+	u, err := url.Parse(addr)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "" {
+		scheme = "udp"
+	}
+	return scheme + "://" + u.Host
+}
+
+func legacyAccept(from bundled_upstream.Upstream, r *dns.Msg) bool {
+	return from.Trusted() || r.Rcode == dns.RcodeSuccess
+}
+
+func fallbackAccept(_ bundled_upstream.Upstream, r *dns.Msg) bool {
+	return r.Rcode == dns.RcodeSuccess || r.Rcode == dns.RcodeNameError
+}
+
+// primaryBudget limits how long the primary pool may take, leaving the rest of the
+// query deadline for the fallback pool.
+func primaryBudget(ctx context.Context, configured time.Duration) time.Duration {
+	if configured <= 0 {
+		configured = defaultPrimaryTimeout
+	}
+	if ddl, ok := ctx.Deadline(); ok {
+		remaining := time.Until(ddl)
+		if remaining <= 0 {
+			return 0
+		}
+		return min(configured, remaining/2)
+	}
+	return configured
+}
+
 // Exec forwards qCtx.Q() to upstreams, and sets qCtx.R().
 // qCtx.Status() will be set as
 // - handler.ContextStatusResponded: if it received a response.
@@ -187,17 +251,67 @@ func (f *fastForward) Exec(ctx context.Context, qCtx *query_context.Context, nex
 }
 
 func (f *fastForward) exec(ctx context.Context, qCtx *query_context.Context) (err error) {
-	r, err := bundled_upstream.ExchangeParallel(ctx, qCtx, f.upstreamWrappers, f.L())
+	if len(f.fallbackWrappers) == 0 {
+		accept := legacyAccept
+		if len(f.upstreamWrappers) == 1 {
+			// Preserve the legacy behavior: a single upstream reply is used as-is.
+			accept = func(bundled_upstream.Upstream, *dns.Msg) bool { return true }
+		}
+		r, from, err := bundled_upstream.ExchangeParallelAccept(ctx, qCtx, f.upstreamWrappers, f.L(), accept)
+		if err != nil {
+			return err
+		}
+		qCtx.SetResponse(r)
+		f.setResponseSource(qCtx, from, false)
+		return nil
+	}
+
+	primaryCtx, cancel := context.WithTimeout(ctx, primaryBudget(ctx, f.primaryTimeout))
+	r, from, primaryErr := bundled_upstream.ExchangeParallelAccept(primaryCtx, qCtx, f.upstreamWrappers, f.L(), fallbackAccept)
+	cancel()
+	if primaryErr == nil {
+		qCtx.SetResponse(r)
+		f.setResponseSource(qCtx, from, false)
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	fallbackCtx, cancelFallback := context.WithCancel(ctx)
+	defer cancelFallback()
+	r, from, err = bundled_upstream.ExchangeParallelAccept(fallbackCtx, qCtx, f.fallbackWrappers, f.L(), fallbackAccept)
 	if err != nil {
-		return err
+		return fmt.Errorf("primary upstreams failed: %v; fallback upstreams failed: %w", primaryErr, err)
 	}
 	qCtx.SetResponse(r)
+	f.setResponseSource(qCtx, from, true)
 	return nil
 }
 
-func (f *fastForward) Shutdown() error {
+func (f *fastForward) setResponseSource(qCtx *query_context.Context, from bundled_upstream.Upstream, fallback bool) {
+	addr := ""
+	if from != nil {
+		addr = sanitizeUpstreamAddr(from.Address())
+	}
+	tag := ""
+	if f.BP != nil {
+		tag = f.Tag()
+	}
+	qCtx.SetResponseInfo(query_context.ResponseInfo{
+		Upstream:  addr,
+		Fallback:  fallback,
+		Forwarder: tag,
+	})
+}
+
+func (f *fastForward) closeUpstreams() {
 	for _, u := range f.upstreamsCloser {
 		u.Close()
 	}
+}
+
+func (f *fastForward) Shutdown() error {
+	f.closeUpstreams()
 	return nil
 }

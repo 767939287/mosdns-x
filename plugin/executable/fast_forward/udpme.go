@@ -30,8 +30,9 @@ import (
 )
 
 type udpmeUpstream struct {
-	addr    string
-	trusted bool
+	addr        string
+	displayAddr string
+	trusted     bool
 }
 
 func newUDPME(addr string, trusted bool) *udpmeUpstream {
@@ -42,6 +43,9 @@ func newUDPME(addr string, trusted bool) *udpmeUpstream {
 }
 
 func (u *udpmeUpstream) Address() string {
+	if u.displayAddr != "" {
+		return u.displayAddr
+	}
 	return u.addr
 }
 
@@ -56,11 +60,11 @@ func (u *udpmeUpstream) Exchange(ctx context.Context, m *dns.Msg) (*dns.Msg, err
 	}
 
 	if m.IsEdns0() != nil {
-		return u.exchangeOPTM(m, ddl)
+		return u.exchangeOPTM(ctx, m, ddl)
 	}
 	mc := m.Copy()
 	mc.SetEdns0(512, false)
-	r, err := u.exchangeOPTM(mc, ddl)
+	r, err := u.exchangeOPTM(ctx, mc, ddl)
 	if err != nil {
 		return nil, err
 	}
@@ -68,13 +72,19 @@ func (u *udpmeUpstream) Exchange(ctx context.Context, m *dns.Msg) (*dns.Msg, err
 	return r, nil
 }
 
-func (u *udpmeUpstream) exchangeOPTM(m *dns.Msg, ddl time.Time) (*dns.Msg, error) {
-	c, err := dns.Dial("udp", u.addr)
+func (u *udpmeUpstream) exchangeOPTM(ctx context.Context, m *dns.Msg, ddl time.Time) (*dns.Msg, error) {
+	d := net.Dialer{Deadline: ddl}
+	conn, err := d.DialContext(ctx, "udp", u.addr)
 	if err != nil {
 		return nil, err
 	}
-	defer c.Close()
-	c.SetDeadline(ddl)
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	c := &dns.Conn{Conn: conn}
+	if err := c.SetDeadline(ddl); err != nil {
+		return nil, err
+	}
 	if opt := m.IsEdns0(); opt != nil {
 		c.UDPSize = opt.UDPSize()
 	}

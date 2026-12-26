@@ -52,21 +52,47 @@ var nopLogger = zap.NewNop()
 
 var ErrAllFailed = errors.New("all upstreams failed")
 
+// AcceptFunc decides whether a response from from is usable.
+type AcceptFunc func(from Upstream, r *dns.Msg) bool
+
+// ExchangeParallel accepts replies from a trusted upstream regardless of rcode,
+// or a NOERROR reply from any upstream. This preserves the legacy behavior.
 func ExchangeParallel(ctx context.Context, qCtx *query_context.Context, upstreams []Upstream, logger *zap.Logger) (*dns.Msg, error) {
+	if len(upstreams) == 1 {
+		return upstreams[0].Exchange(ctx, qCtx.Q().Copy())
+	}
+	r, _, err := exchangeParallel(ctx, qCtx, upstreams, logger, func(from Upstream, r *dns.Msg) bool {
+		return from.Trusted() || r.Rcode == dns.RcodeSuccess
+	})
+	return r, err
+}
+
+// ExchangeParallelAccept exchanges q with all upstreams concurrently and returns
+// the first reply accepted by accept, together with the upstream it came from.
+// Every upstream receives its own copy of q so goroutines never share a mutable msg.
+func ExchangeParallelAccept(ctx context.Context, qCtx *query_context.Context, upstreams []Upstream, logger *zap.Logger, accept AcceptFunc) (*dns.Msg, Upstream, error) {
+	return exchangeParallel(ctx, qCtx, upstreams, logger, accept)
+}
+
+func exchangeParallel(ctx context.Context, qCtx *query_context.Context, upstreams []Upstream, logger *zap.Logger, accept AcceptFunc) (*dns.Msg, Upstream, error) {
 	if logger == nil {
 		logger = nopLogger
 	}
 
 	q := qCtx.Q()
 	t := len(upstreams)
-	if t == 1 {
-		return upstreams[0].Exchange(ctx, q)
+	if t == 0 {
+		return nil, nil, ErrAllFailed
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
 
 	c := make(chan *parallelResult, t) // use buf chan to avoid blocking.
-	qCopy := q.Copy()                  // qCtx is not safe for concurrent use.
 	for _, u := range upstreams {
 		u := u
+		qCopy := q.Copy() // qCtx is not safe for concurrent use, and upstreams may modify q.
 		go func() {
 			r, err := u.Exchange(ctx, qCopy)
 			c <- &parallelResult{
@@ -89,14 +115,14 @@ func ExchangeParallel(ctx context.Context, qCtx *query_context.Context, upstream
 				continue
 			}
 
-			if res.from.Trusted() || res.r.Rcode == dns.RcodeSuccess {
-				return res.r, nil
+			if accept(res.from, res.r) {
+				return res.r, res.from, nil
 			}
 			continue
 
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		}
 	}
-	return nil, ErrAllFailed
+	return nil, nil, ErrAllFailed
 }

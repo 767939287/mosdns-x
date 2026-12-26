@@ -21,8 +21,10 @@ package query_summary
 
 import (
 	"context"
+	"net"
 	"time"
 
+	"github.com/miekg/dns"
 	"go.uber.org/zap"
 
 	"github.com/pmkol/mosdns-x/coremain"
@@ -35,7 +37,7 @@ const (
 )
 
 func init() {
-	coremain.RegNewPluginFunc(PluginType, Init, func() interface{} { return new(*Args) })
+	coremain.RegNewPluginFunc(PluginType, Init, func() interface{} { return new(Args) })
 	coremain.RegNewPersetPluginFunc("_query_summary", func(bp *coremain.BP) (coremain.Plugin, error) {
 		return newLogger(bp, &Args{}), nil
 	})
@@ -45,6 +47,9 @@ var _ coremain.ExecutablePlugin = (*logger)(nil)
 
 type Args struct {
 	Msg string `yaml:"msg"`
+	// Details enables logging of response source, fallback flag, forwarding
+	// plugin tag, cache source and answer IPs.
+	Details bool `yaml:"details"`
 }
 
 func (a *Args) init() {
@@ -73,7 +78,7 @@ func (l *logger) Exec(ctx context.Context, qCtx *C.Context, next executable_seq.
 
 	q := qCtx.Q()
 	if len(q.Question) != 1 {
-		return nil
+		return err
 	}
 	question := q.Question[0]
 	respRcode := -1
@@ -90,15 +95,68 @@ func (l *logger) Exec(ctx context.Context, qCtx *C.Context, next executable_seq.
 	case C.ProtocolHTTPS, C.ProtocolH2, C.ProtocolH3, C.ProtocolQUIC, C.ProtocolTLS:
 		inboundInfo = append(inboundInfo, zap.String("server_name", qCtx.ReqMeta().GetServerName()))
 	}
-	l.BP.L().Info(
-		l.args.Msg,
-		append(inboundInfo,
-			zap.String("qname", question.Name),
-			zap.Uint16("qtype", question.Qtype),
-			zap.Uint16("qclass", question.Qclass),
-			zap.Int("resp_rcode", respRcode),
-			zap.Duration("elapsed", time.Since(qCtx.StartTime())),
-			zap.Error(err))...,
+	fields := append(inboundInfo,
+		zap.String("qname", question.Name),
+		zap.Uint16("qtype", question.Qtype),
+		zap.Uint16("qclass", question.Qclass),
+		zap.Int("resp_rcode", respRcode),
+		zap.Duration("elapsed", time.Since(qCtx.StartTime())),
+		zap.Error(err),
 	)
+	if l.args.Details {
+		r := qCtx.R()
+		var info C.ResponseInfo
+		if err != nil {
+			r = nil
+		} else if r != nil {
+			info = qCtx.ResponseInfo()
+		}
+		source := ""
+		switch {
+		case info.Cache != "":
+			source = "cache"
+		case info.Forwarder != "" || info.Upstream != "":
+			source = "upstream"
+		}
+		fields = append(fields,
+			zap.String("resp_source", source),
+			zap.String("resp_upstream", info.Upstream),
+			zap.Bool("resp_fallback", info.Fallback),
+			zap.String("resp_forwarder", info.Forwarder),
+			zap.String("resp_cache", info.Cache),
+			zap.String("resp_cache_backend", info.CacheBackend),
+			zap.Strings("answer_ips", answerIPs(r)),
+		)
+	}
+	l.BP.L().Info(l.args.Msg, fields...)
 	return err
+}
+
+func answerIPs(r *dns.Msg) []string {
+	if r == nil {
+		return nil
+	}
+	var ips []string
+	seen := make(map[string]struct{})
+	for _, rr := range r.Answer {
+		var ip net.IP
+		switch v := rr.(type) {
+		case *dns.A:
+			ip = v.A
+		case *dns.AAAA:
+			ip = v.AAAA
+		default:
+			continue
+		}
+		s := ip.String()
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		ips = append(ips, s)
+	}
+	return ips
 }

@@ -103,8 +103,9 @@ type Context struct {
 	id            uint32 // additional uint to distinguish duplicated msg
 	reqMeta       *RequestMeta
 
-	r     *dns.Msg
-	marks map[uint]struct{}
+	r            *dns.Msg
+	marks        map[uint]struct{}
+	responseInfo *responseInfoState
 }
 
 var (
@@ -130,6 +131,7 @@ func NewContext(q *dns.Msg, meta *RequestMeta) *Context {
 		reqMeta:       meta,
 		id:            atomic.AddUint32(&contextUid, 1),
 		startTime:     time.Now(),
+		responseInfo:  new(responseInfoState),
 	}
 
 	return ctx
@@ -183,6 +185,9 @@ func (ctx *Context) R() *dns.Msg {
 // Note: It just stores the pointer of r. So the caller
 // shouldn't modify or read r after the call.
 func (ctx *Context) SetResponse(r *dns.Msg) {
+	if r != ctx.r {
+		ctx.SetResponseInfo(ResponseInfo{})
+	}
 	ctx.r = r
 }
 
@@ -222,6 +227,7 @@ func (ctx *Context) CopyTo(d *Context) *Context {
 	if r := ctx.r; r != nil {
 		d.r = r.Copy()
 	}
+	d.responseInfo = &responseInfoState{info: ctx.ResponseInfo()}
 	for m := range ctx.marks {
 		d.AddMark(m)
 	}

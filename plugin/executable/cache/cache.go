@@ -77,6 +77,7 @@ type cachePlugin struct {
 
 	whenHit      executable_seq.Executable
 	backend      cache.Backend
+	backendName  string
 	lazyUpdateSF singleflight.Group
 
 	queryTotal   prometheus.Counter
@@ -91,6 +92,7 @@ func Init(bp *coremain.BP, args interface{}) (p coremain.Plugin, err error) {
 
 func newCachePlugin(bp *coremain.BP, args *Args) (*cachePlugin, error) {
 	var c cache.Backend
+	backendName := "memory"
 	if len(args.Redis) != 0 {
 		opt, err := redis.ParseURL(args.Redis)
 		if err != nil {
@@ -109,6 +111,7 @@ func newCachePlugin(bp *coremain.BP, args *Args) (*cachePlugin, error) {
 			return nil, fmt.Errorf("failed to init redis cache, %w", err)
 		}
 		c = rc
+		backendName = "redis"
 	} else {
 		c = mem_cache.NewMemCache(args.Size, 0)
 	}
@@ -127,10 +130,11 @@ func newCachePlugin(bp *coremain.BP, args *Args) (*cachePlugin, error) {
 	}
 
 	p := &cachePlugin{
-		BP:      bp,
-		args:    args,
-		whenHit: whenHit,
-		backend: c,
+		BP:          bp,
+		args:        args,
+		whenHit:     whenHit,
+		backend:     c,
+		backendName: backendName,
 
 		queryTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "query_total",
@@ -180,6 +184,10 @@ func (c *cachePlugin) Exec(ctx context.Context, qCtx *query_context.Context, nex
 		cachedResp.Id = q.Id // change msg id
 		c.L().Debug("cache hit", qCtx.InfoField())
 		qCtx.SetResponse(cachedResp)
+		qCtx.SetResponseInfo(query_context.ResponseInfo{
+			Cache:        c.Tag(),
+			CacheBackend: c.backendName,
+		})
 		if c.whenHit != nil {
 			return c.whenHit.Exec(ctx, qCtx, nil)
 		}
