@@ -21,7 +21,9 @@ package mlog
 
 import (
 	"fmt"
+	"net/url"
 	"os"
+	"path/filepath"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -40,6 +42,9 @@ type LogConfig struct {
 
 	// OmitTime omits the time in log.
 	OmitTime bool `yaml:"omit_time"`
+
+	// Overwrite truncates the log file on startup instead of appending.
+	Overwrite bool `yaml:"overwrite"`
 
 	// parsed level
 	lvl zapcore.Level
@@ -66,7 +71,7 @@ func NewLogger(lc *LogConfig) (*zap.Logger, error) {
 func newLoggerFromCfg(lc *LogConfig) (*zap.Logger, error) {
 	var out zapcore.WriteSyncer
 	if lf := lc.File; len(lf) > 0 {
-		f, _, err := zap.Open(lf)
+		f, err := openLogFile(lf, lc.Overwrite)
 		if err != nil {
 			return nil, fmt.Errorf("open log file: %w", err)
 		}
@@ -84,6 +89,65 @@ func newLoggerFromCfg(lc *LogConfig) (*zap.Logger, error) {
 		return newLogger(zapcore.NewJSONEncoder, ec, lc.lvl, out), nil
 	}
 	return newLogger(zapcore.NewConsoleEncoder, ec, lc.lvl, out), nil
+}
+
+func openLogFile(lf string, overwrite bool) (zapcore.WriteSyncer, error) {
+	if !overwrite {
+		f, _, err := zap.Open(lf)
+		return f, err
+	}
+	path, ok := overwritePath(lf)
+	if !ok {
+		f, _, err := zap.Open(lf)
+		return f, err
+	}
+	if fi, err := os.Stat(path); err == nil && !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("log file %q is not a regular file (mode %s)", lf, fi.Mode())
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o666)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("log file %q is not a regular file (mode %s)", lf, fi.Mode())
+	}
+	if err := f.Truncate(0); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return zapcore.AddSync(f), nil
+}
+
+func overwritePath(lf string) (string, bool) {
+	if lf == "stdout" || lf == "stderr" {
+		return "", false
+	}
+	if filepath.IsAbs(lf) {
+		return lf, true
+	}
+	u, err := url.Parse(lf)
+	if err != nil {
+		return "", false
+	}
+	if u.Scheme == "" {
+		return lf, true
+	}
+	if u.Scheme != "file" {
+		return "", false
+	}
+	if u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.Port() != "" {
+		return "", false
+	}
+	if hn := u.Hostname(); hn != "" && hn != "localhost" {
+		return "", false
+	}
+	return u.Path, true
 }
 
 func newLogger(
