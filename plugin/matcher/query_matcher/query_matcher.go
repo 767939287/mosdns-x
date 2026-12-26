@@ -22,6 +22,7 @@ package querymatcher
 import (
 	"context"
 	"io"
+	"strings"
 
 	"github.com/miekg/dns"
 	"go.uber.org/zap"
@@ -93,6 +94,19 @@ func newQueryMatcher(bp *coremain.BP, args *Args) (m *queryMatcher, err error) {
 	m = new(queryMatcher)
 	m.BP = bp
 	m.args = args
+	var domains []string
+	var ruleDomains []*coremain.RuleSetDomainMatcher
+	for _, entry := range args.Domain {
+		if name, ok := strings.CutPrefix(entry, "rule-set:"); ok {
+			ruleDomain, err := bp.M().NewRuleSetDomainMatcher(name)
+			if err != nil {
+				return nil, err
+			}
+			ruleDomains = append(ruleDomains, ruleDomain)
+		} else {
+			domains = append(domains, entry)
+		}
+	}
 	if len(args.ClientIP) > 0 {
 		l, err := netlist.BatchLoadProvider(args.ClientIP, bp.M().GetDataManager())
 		if err != nil {
@@ -113,12 +127,15 @@ func newQueryMatcher(bp *coremain.BP, args *Args) (m *queryMatcher, err error) {
 	}
 	if len(args.Domain) > 0 {
 		mg, err := domain.BatchLoadDomainProvider(
-			args.Domain,
+			domains,
 			bp.M().GetDataManager(),
 			bp.M().GetGeoSite(),
 		)
 		if err != nil {
 			return nil, err
+		}
+		for _, ruleDomain := range ruleDomains {
+			mg.Append(ruleDomain)
 		}
 		m.matcherGroup = append(m.matcherGroup, msg_matcher.NewQNameMatcher(mg))
 		m.closer = append(m.closer, mg)

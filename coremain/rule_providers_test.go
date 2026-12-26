@@ -96,6 +96,27 @@ func TestRuleSetQueryAndResponse(t *testing.T) {
 	}
 	defer manager.Close()
 	m := &Mosdns{ruleProviders: manager}
+	for _, name := range []string{"", "missing"} {
+		if _, err := m.NewRuleSetDomainMatcher(name); err == nil {
+			t.Fatalf("invalid domain rule provider %q accepted", name)
+		}
+	}
+	for _, tc := range []struct {
+		provider string
+		want     bool
+	}{
+		{"Domains", true},
+		{"ips", false},
+		{"clients", false},
+	} {
+		matcher, err := m.NewRuleSetDomainMatcher(tc.provider)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, got := matcher.Match("www.example.com."); got != tc.want {
+			t.Errorf("domain match via %s = %v; want %v", tc.provider, got, tc.want)
+		}
+	}
 	if _, err := m.NewRuleSetMatcher([]string{"missing"}, false); err == nil {
 		t.Fatal("unknown provider was accepted")
 	}

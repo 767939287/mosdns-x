@@ -47,6 +47,8 @@ geox-url:
 
 支持顶层 `rule-providers`，原有 `data_providers` 和 `provider:` 引用保持不变。规则集合在 `query_matcher` 或 `response_matcher` 中通过 `args.rule_set: [集合名]` 引用，不使用 mihomo 的代理策略和顶层 `rules`。同一 `rule_set` 列表内任意集合命中即可；与匹配器的其他条件之间仍为 AND。
 
+也可在 `query_matcher` 的 `args.domain` 中写 `domain: ['provider:geosite:geolocation-cn', 'rule-set:ChinaDomain']`。两条域名规则任一命中即可，再与 `qtype`、`client_ip` 等其他字段按 AND 匹配。`domain` 内的 `rule-set:` 只检查查询域名，不检查 IP 或客户端地址；独立的 `args.rule_set` 行为不变。
+
 ```yaml
 rule-providers:
   google:

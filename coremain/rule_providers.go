@@ -65,6 +65,25 @@ func mergeRuleProviders(dst, src *Config) error {
 	return nil
 }
 
+type RuleSetDomainMatcher struct {
+	provider *rule_provider.Provider
+}
+
+func (m *Mosdns) NewRuleSetDomainMatcher(name string) (*RuleSetDomainMatcher, error) {
+	if m.ruleProviders != nil && name != "" {
+		if p := m.ruleProviders.Get(name); p != nil {
+			return &RuleSetDomainMatcher{provider: p}, nil
+		}
+	}
+	return nil, fmt.Errorf("rule provider %q is not configured", name)
+}
+
+func (m *RuleSetDomainMatcher) Match(name string) (struct{}, bool) {
+	return struct{}{}, m.provider.MatchDomain(name)
+}
+
+func (m *RuleSetDomainMatcher) Len() int { return m.provider.Len() }
+
 func (m *Mosdns) NewRuleSetMatcher(names []string, response bool) (executable_seq.Matcher, error) {
 	matcher := &ruleSetMatcher{response: response}
 	for _, name := range names {
