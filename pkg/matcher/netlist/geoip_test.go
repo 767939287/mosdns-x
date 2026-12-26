@@ -1,6 +1,7 @@
 package netlist
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -174,5 +175,94 @@ func TestParseV2rayIPDatExtractsSelectedTags(t *testing.T) {
 	}
 	if _, err := ParseV2rayIPDat([]byte{0xff}, "cn"); err == nil {
 		t.Fatal("malformed data was accepted")
+	}
+}
+
+func TestParseV2rayIPDatValidatesUnselectedCIDR(t *testing.T) {
+	good := encodeGeoIP(t, geoIPEntry("CN", 1, 24), geoIPEntry("US", 2, 24))
+	bad := encodeGeoIP(t, geoIPEntry("CN", 1, 24), geoIPEntry("US", 2, 33))
+	if _, err := ParseV2rayIPDat(bad, "cn"); err == nil {
+		t.Fatal("corrupt unselected CIDR was accepted")
+	}
+	l, err := ParseV2rayIPDat(good, "cn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := l.Match(netip.MustParseAddr("1.1.1.9")); err != nil || !ok {
+		t.Fatalf("selected prefix missing: ok=%v err=%v", ok, err)
+	}
+	if ok, err := l.Match(netip.MustParseAddr("2.2.2.9")); err != nil || ok {
+		t.Fatalf("unselected prefix present: ok=%v err=%v", ok, err)
+	}
+	both, err := ParseV2rayIPDat(good, "us,cn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, addr := range []string{"1.1.1.9", "2.2.2.9"} {
+		if ok, err := both.Match(netip.MustParseAddr(addr)); err != nil || !ok {
+			t.Fatalf("prefix %s missing: ok=%v err=%v", addr, ok, err)
+		}
+	}
+	if _, err := ParseV2rayIPDat(good[:len(good)-1], "cn"); err == nil {
+		t.Fatal("truncated geoip data was accepted")
+	}
+}
+
+func TestGeoIPRejectsCorruptUnselectedCategoryOnBootstrapAndUpdate(t *testing.T) {
+	good := encodeGeoIP(t, geoIPEntry("CN", 1, 24), geoIPEntry("US", 2, 24))
+	bad := encodeGeoIP(t, geoIPEntry("CN", 3, 24), geoIPEntry("US", 2, 33))
+	badPath := filepath.Join(t.TempDir(), "geoip.dat")
+	badUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(bad)
+	}))
+	defer badUpstream.Close()
+	if _, err := NewGeoIP(badPath, badUpstream.URL, true); err == nil {
+		t.Fatal("bootstrap accepted corrupt unselected category")
+	}
+	if _, err := os.Stat(badPath); !os.IsNotExist(err) {
+		t.Fatalf("corrupt bootstrap file persisted: %v", err)
+	}
+	if entries, err := os.ReadDir(filepath.Dir(badPath)); err != nil || len(entries) != 0 {
+		t.Fatalf("bootstrap left temporary files: %v %v", entries, err)
+	}
+
+	var payload atomic.Value
+	payload.Store(good)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload.Load().([]byte))
+	}))
+	defer upstream.Close()
+	path := filepath.Join(t.TempDir(), "geoip.dat")
+	g, err := NewGeoIP(path, upstream.URL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	matcher, err := g.NewMatcher([]string{"cn"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, lastSuccess, _ := g.Status()
+
+	spacedCode := encodeGeoIP(t, geoIPEntry(" CN ", 3, 24), geoIPEntry("US", 2, 24))
+	for _, corrupt := range [][]byte{bad, good[:len(good)-1], spacedCode} {
+		payload.Store(corrupt)
+		if err := g.Update(context.Background()); err == nil {
+			t.Fatal("update accepted corrupt or truncated geoip data")
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, good) {
+			t.Fatalf("failed update changed file: err=%v", err)
+		}
+		if ok, err := matcher.Match(netip.MustParseAddr("1.1.1.9")); err != nil || !ok {
+			t.Fatalf("old matcher lost after failed update: ok=%v err=%v", ok, err)
+		}
+		if ok, err := matcher.Match(netip.MustParseAddr("3.3.3.9")); err != nil || ok {
+			t.Fatalf("new prefixes leaked after failed update: ok=%v err=%v", ok, err)
+		}
+		_, categories, gotSuccess, lastError := g.Status()
+		if !reflect.DeepEqual(categories, []string{"cn", "us"}) || gotSuccess != lastSuccess || lastError == "" {
+			t.Fatalf("unexpected status after failed update: %v %q %q", categories, gotSuccess, lastError)
+		}
 	}
 }

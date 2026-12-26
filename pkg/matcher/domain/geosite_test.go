@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
@@ -335,5 +336,121 @@ func TestParseV2rayDomainFileExtractsSelectedTags(t *testing.T) {
 	}
 	if _, err := ParseV2rayDomainFile([]byte{0xff}, ParseV2Suffix("cn")...); err == nil {
 		t.Fatal("malformed data was accepted")
+	}
+}
+
+func TestGeoSiteLateRegistrationAfterReplacedFileUsesNewGeneration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "geosite.dat")
+	first := encodeGeoSite(t, category("CN", "cn-first.test"))
+	second := encodeGeoSite(t, category("CN", "cn-second-longer.test"), category("ADS", "ads-second.test"))
+	if err := os.WriteFile(path, first, 0600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(path, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	g, err := NewGeoSite(path, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cn, err := parseTextDomainFile([]byte("geosite:cn\n"), g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, second, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ads, err := parseTextDomainFile([]byte("geosite:ads\n"), g)
+	if err != nil {
+		t.Fatalf("late registration after file replacement: %v", err)
+	}
+	matchesGeoSite(t, ads, "ads-second.test", true)
+	matchesGeoSite(t, ads, "ads-first.test", false)
+	matchesGeoSite(t, cn, "cn-first.test", true)
+	matchesGeoSite(t, cn, "cn-second-longer.test", false)
+}
+
+func TestGeoSiteUpdateKeepsFileOnTruncatedDAT(t *testing.T) {
+	good := encodeGeoSite(t, category("CN", "cn.test"))
+	var payload atomic.Value
+	payload.Store(good)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload.Load().([]byte))
+	}))
+	defer upstream.Close()
+
+	path := filepath.Join(t.TempDir(), "geosite.dat")
+	if err := os.WriteFile(path, good, 0600); err != nil {
+		t.Fatal(err)
+	}
+	g, err := NewGeoSite(path, upstream.URL, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cn, err := parseTextDomainFile([]byte("geosite:cn\n"), g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Seal(); err != nil {
+		t.Fatal(err)
+	}
+
+	payload.Store(good[:len(good)-2])
+	if err := g.Update(t.Context()); err == nil {
+		t.Fatal("truncated geosite update was accepted")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(got, good) {
+		t.Fatalf("failed update changed file: err=%v", err)
+	}
+	matchesGeoSite(t, cn, "cn.test", true)
+	_, _, lastSuccess, lastError := g.Status()
+	if lastSuccess != "" || lastError == "" {
+		t.Fatalf("unexpected status: lastSuccess=%q lastError=%q", lastSuccess, lastError)
+	}
+}
+
+func TestGeoSiteLateRegistrationBootstrapsAfterSeal(t *testing.T) {
+	data := encodeGeoSite(t, category("CN", "cn.test"), category("ADS", "ad.test"))
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write(data)
+	}))
+	defer upstream.Close()
+
+	path := filepath.Join(t.TempDir(), "geosite.dat")
+	g, err := NewGeoSite(path, upstream.URL, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	cn, err := parseTextDomainFile([]byte("geosite:cn\n"), g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ads, err := parseTextDomainFile([]byte("geosite:ads\n"), g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("downloads = %d, want 1", hits.Load())
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("bootstrap file missing or changed: err=%v", err)
+	}
+	matchesGeoSite(t, cn, "cn.test", true)
+	matchesGeoSite(t, ads, "ad.test", true)
+	_, _, lastSuccess, lastError := g.Status()
+	if lastSuccess == "" || lastError != "" {
+		t.Fatalf("unexpected status: lastSuccess=%q lastError=%q", lastSuccess, lastError)
 	}
 }

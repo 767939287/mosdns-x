@@ -22,9 +22,11 @@ package netlist
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -205,32 +207,64 @@ func ParseV2rayIPDat(in []byte, args string) (*List, error) {
 	for _, tag := range tags {
 		wanted[tag] = struct{}{}
 	}
-	entries := make(map[string]*v2data.GeoIP, len(wanted))
-	err := v2data.WalkGeoEntries(in, func(code string, raw []byte) error {
-		key := strings.ToLower(code)
-		if _, ok := wanted[key]; !ok {
-			return nil
-		}
-		entry := new(v2data.GeoIP)
-		if err := proto.Unmarshal(raw, entry); err != nil {
-			return err
-		}
-		entries[key] = entry
-		return nil
-	})
+	_, prefixes, err := scanGeoIP(bytes.NewReader(in), int64(len(in)), wanted, false)
 	if err != nil {
 		return nil, err
 	}
+	return buildGeoIPList(prefixes, tags)
+}
 
+// scanGeoIP validates every category and CIDR of a GeoIPList stream. Prefixes
+// are only decoded for the categories named in wanted. In strict mode the
+// category keys are trimmed, duplicates and empty categories are rejected, and
+// the sorted category list is returned.
+func scanGeoIP(r io.ReaderAt, size int64, wanted map[string]struct{}, strict bool) ([]string, map[string][]netip.Prefix, error) {
+	var categories []string
+	prefixes := make(map[string][]netip.Prefix, len(wanted))
+	seen := make(map[string]struct{})
+	err := v2data.IndexGeoEntries(r, size, func(entry v2data.GeoEntrySpan) error {
+		key := strings.ToLower(entry.CountryCode)
+		if strict {
+			category := strings.TrimSpace(key)
+			if category == "" {
+				return errors.New("empty geoip category")
+			}
+			if _, exists := seen[category]; exists {
+				return fmt.Errorf("duplicate geoip category %q", category)
+			}
+			seen[category] = struct{}{}
+			categories = append(categories, category)
+		}
+		_, want := wanted[key]
+		cidrs, err := v2data.ScanGeoIPEntry(r, entry.Offset, entry.Length, want)
+		if err != nil {
+			return fmt.Errorf("geoip category %q: %w", key, err)
+		}
+		if want {
+			prefixes[key] = cidrs
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if strict {
+		if len(categories) == 0 {
+			return nil, nil, errors.New("geoip contains no categories")
+		}
+		slices.Sort(categories)
+	}
+	return categories, prefixes, nil
+}
+
+func buildGeoIPList(prefixes map[string][]netip.Prefix, tags []string) (*List, error) {
 	l := NewList()
 	for _, tag := range tags {
-		entry := entries[tag]
-		if entry == nil || entry.GetCidr() == nil {
+		cidrs := prefixes[tag]
+		if len(cidrs) == 0 {
 			return nil, fmt.Errorf("tag %s does not exist", tag)
 		}
-		if err := LoadFromV2CIDR(l, entry.GetCidr()); err != nil {
-			return nil, fmt.Errorf("failed to parse v2 cidr data, %w", err)
-		}
+		l.Append(cidrs...)
 	}
 	l.Sort()
 	return l, nil

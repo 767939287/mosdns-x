@@ -10,15 +10,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"google.golang.org/protobuf/proto"
-
-	"github.com/pmkol/mosdns-x/pkg/matcher/v2data"
 )
 
 const DefaultGeoIPURL = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat"
@@ -63,38 +58,50 @@ func NewGeoIP(path, source string, autoUpdate bool) (*GeoIP, error) {
 }
 
 func (g *GeoIP) loadInitial(ctx context.Context) (*geoIPSnapshot, error) {
-	b, err := os.ReadFile(g.path)
+	f, err := os.Open(g.path)
 	if err == nil {
-		categories, decodeErr := indexGeoIP(b)
-		if decodeErr != nil {
-			return nil, fmt.Errorf("decode geoip %s: %w", g.path, decodeErr)
+		categories, _, scanErr := scanGeoIPFile(f, nil)
+		_ = f.Close()
+		if scanErr != nil {
+			return nil, fmt.Errorf("decode geoip %s: %w", g.path, scanErr)
 		}
 		return &geoIPSnapshot{categories: categories}, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) || !g.bootstrap {
 		return nil, fmt.Errorf("load geoip %s: %w", g.path, err)
 	}
-	categories, b, err := g.fetch(ctx)
+	tmp, err := g.download(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("load geoip %s: %w", g.path, err)
 	}
-	if err := g.persist(b); err != nil {
+	f, err = os.Open(tmp)
+	if err != nil {
+		_ = os.Remove(tmp)
+		return nil, fmt.Errorf("load geoip %s: %w", g.path, err)
+	}
+	categories, _, err := scanGeoIPFile(f, nil)
+	_ = f.Close()
+	if err != nil {
+		_ = os.Remove(tmp)
+		return nil, fmt.Errorf("load geoip %s: %w", g.path, fmt.Errorf("decode geoip: %w", err))
+	}
+	if err := os.Rename(tmp, g.path); err != nil {
+		_ = os.Remove(tmp)
 		return nil, err
 	}
 	now := time.Now().UTC()
 	return &geoIPSnapshot{categories: categories, lastSuccess: &now}, nil
 }
 
-func (g *GeoIP) fetch(ctx context.Context) ([]string, []byte, error) {
-	b, err := g.download(ctx)
+func scanGeoIPFile(f *os.File, wanted map[string]struct{}) ([]string, map[string][]netip.Prefix, error) {
+	fi, err := f.Stat()
 	if err != nil {
 		return nil, nil, err
 	}
-	categories, err := indexGeoIP(b)
-	if err != nil {
-		return nil, nil, err
+	if fi.Size() > maxGeoIPSize {
+		return nil, nil, errors.New("geoip file exceeds 64 MiB")
 	}
-	return categories, b, nil
+	return scanGeoIP(f, fi.Size(), wanted, true)
 }
 
 func (g *GeoIP) Status() (path string, categories []string, lastSuccess string, lastError string) {
@@ -130,27 +137,51 @@ func (g *GeoIP) Update(ctx context.Context) (err error) {
 			})
 		}
 	}()
-	categories, b, err := g.fetch(ctx)
+	tagsByMatcher := make(map[*GeoIPMatcher][]string, len(g.matchers))
+	wanted := make(map[string]struct{})
+	for matcher := range g.matchers {
+		tags := strings.Split(matcher.tags, ",")
+		tagsByMatcher[matcher] = tags
+		for _, tag := range tags {
+			wanted[tag] = struct{}{}
+		}
+	}
+	tmp, err := g.download(ctx)
 	if err != nil {
 		return err
+	}
+	defer func() {
+		if tmp != "" {
+			_ = os.Remove(tmp)
+		}
+	}()
+	f, err := os.Open(tmp)
+	if err != nil {
+		return err
+	}
+	categories, prefixes, err := scanGeoIPFile(f, wanted)
+	_ = f.Close()
+	if err != nil {
+		return fmt.Errorf("decode geoip: %w", err)
 	}
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	matchers := make(map[*GeoIPMatcher]*List, len(g.matchers))
-	for matcher := range g.matchers {
+	matchers := make(map[*GeoIPMatcher]*List, len(tagsByMatcher))
+	for matcher, tags := range tagsByMatcher {
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		list, parseErr := ParseV2rayIPDat(b, matcher.tags)
+		list, parseErr := buildGeoIPList(prefixes, tags)
 		if parseErr != nil {
 			return fmt.Errorf("update geoip categories %q: %w", matcher.tags, parseErr)
 		}
 		matchers[matcher] = list
 	}
-	if err = g.persist(b); err != nil {
+	if err = os.Rename(tmp, g.path); err != nil {
 		return err
 	}
+	tmp = ""
 	for matcher, list := range matchers {
 		matcher.current.Store(list)
 	}
@@ -197,12 +228,30 @@ func (g *GeoIP) NewMatcher(tags []string) (*GeoIPMatcher, error) {
 	if g.closed {
 		return nil, errors.New("geoip updater is closed")
 	}
-	b, err := os.ReadFile(g.path)
-	if err != nil {
-		return nil, fmt.Errorf("load geoip %s: %w", g.path, err)
-	}
 	joined := strings.Join(normalized, ",")
-	list, err := ParseV2rayIPDat(b, joined)
+	f, err := os.Open(g.path)
+	if err != nil {
+		return nil, fmt.Errorf("load geoip categories %q: %w", joined, err)
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("load geoip categories %q: %w", joined, err)
+	}
+	if fi.Size() > maxGeoIPSize {
+		_ = f.Close()
+		return nil, fmt.Errorf("load geoip categories %q: %w", joined, errors.New("geoip file exceeds 64 MiB"))
+	}
+	wanted := make(map[string]struct{}, len(normalized))
+	for _, tag := range normalized {
+		wanted[tag] = struct{}{}
+	}
+	_, prefixes, err := scanGeoIP(f, fi.Size(), wanted, false)
+	_ = f.Close()
+	if err != nil {
+		return nil, fmt.Errorf("load geoip categories %q: %w", joined, err)
+	}
+	list, err := buildGeoIPList(prefixes, normalized)
 	if err != nil {
 		return nil, fmt.Errorf("load geoip categories %q: %w", joined, err)
 	}
@@ -263,7 +312,7 @@ func validGeoIPURL(u *url.URL) bool {
 	return (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil
 }
 
-func (g *GeoIP) download(ctx context.Context) ([]byte, error) {
+func (g *GeoIP) download(ctx context.Context) (path string, err error) {
 	client := &http.Client{
 		Timeout: 45 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -285,7 +334,7 @@ func (g *GeoIP) download(ctx context.Context) ([]byte, error) {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.source, nil)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -293,80 +342,34 @@ func (g *GeoIP) download(ctx context.Context) ([]byte, error) {
 		if errors.As(err, &requestErr) {
 			err = requestErr.Err
 		}
-		return nil, fmt.Errorf("download geoip: %w", err)
+		return "", fmt.Errorf("download geoip: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("download geoip: HTTP %d", resp.StatusCode)
+		return "", fmt.Errorf("download geoip: HTTP %d", resp.StatusCode)
 	}
-	return readGeoIP(resp.Body)
-}
-
-func readGeoIP(r io.Reader) ([]byte, error) {
-	b, err := io.ReadAll(io.LimitReader(r, maxGeoIPSize+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(b) > maxGeoIPSize {
-		return nil, errors.New("geoip file exceeds 64 MiB")
-	}
-	return b, nil
-}
-
-func (g *GeoIP) persist(b []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(g.path), ".geoip-*")
 	if err != nil {
-		return err
+		return "", err
 	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(b)
-	if err == nil {
-		err = f.Sync()
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
+	defer func() {
+		if err != nil {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+		}
+	}()
+	n, err := io.Copy(f, io.LimitReader(resp.Body, maxGeoIPSize+1))
 	if err != nil {
-		return err
+		return "", fmt.Errorf("download geoip: %w", err)
 	}
-	return os.Rename(f.Name(), g.path)
-}
-
-func indexGeoIP(b []byte) ([]string, error) {
-	seen := make(map[string]struct{})
-	categories := make([]string, 0)
-	err := v2data.WalkGeoEntries(b, func(code string, raw []byte) error {
-		key := strings.ToLower(strings.TrimSpace(code))
-		if key == "" {
-			return errors.New("empty geoip category")
-		}
-		if _, exists := seen[key]; exists {
-			return fmt.Errorf("duplicate geoip category %q", key)
-		}
-		seen[key] = struct{}{}
-		entry := new(v2data.GeoIP)
-		if err := proto.Unmarshal(raw, entry); err != nil {
-			return fmt.Errorf("geoip category %q: %w", key, err)
-		}
-		for i, cidr := range entry.GetCidr() {
-			ip, ok := netip.AddrFromSlice(cidr.GetIp())
-			if !ok {
-				return fmt.Errorf("geoip category %q: invalid ip data at index #%d: %s", key, i, cidr.GetIp())
-			}
-			prefix := netip.PrefixFrom(ip, int(cidr.GetPrefix()))
-			if !prefix.IsValid() {
-				return fmt.Errorf("geoip category %q: invalid cidr data at index #%d: %s", key, i, cidr.String())
-			}
-		}
-		categories = append(categories, key)
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("decode geoip: %w", err)
+	if n > maxGeoIPSize {
+		return "", errors.New("geoip file exceeds 64 MiB")
 	}
-	if len(categories) == 0 {
-		return nil, errors.New("geoip contains no categories")
+	if err = f.Sync(); err != nil {
+		return "", err
 	}
-	slices.Sort(categories)
-	return categories, nil
+	if err = f.Close(); err != nil {
+		return "", err
+	}
+	return f.Name(), nil
 }
