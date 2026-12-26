@@ -21,6 +21,7 @@ package responsematcher
 
 import (
 	"context"
+	"errors"
 	"io"
 
 	"github.com/miekg/dns"
@@ -52,6 +53,8 @@ type Args struct {
 	IP      []string `yaml:"ip"`
 	CNAME   []string `yaml:"cname"`
 	RuleSet []string `yaml:"rule_set"`
+	Geosite []string `yaml:"geosite"`
+	GeoIP   []string `yaml:"geoip"`
 }
 
 type responseMatcher struct {
@@ -82,6 +85,10 @@ func newResponseMatcher(bp *coremain.BP, args *Args) (m *responseMatcher, err er
 	m.BP = bp
 	m.args = args
 
+	if len(args.Geosite) > 0 {
+		return nil, errors.New("response_matcher does not support geosite; use cname with geosite selectors instead")
+	}
+
 	if len(args.RCode) > 0 {
 		m.matcherGroup = append(m.matcherGroup, msg_matcher.NewRCodeMatcher(elem.NewIntMatcher(args.RCode)))
 	}
@@ -110,12 +117,15 @@ func newResponseMatcher(bp *coremain.BP, args *Args) (m *responseMatcher, err er
 		bp.L().Info("ip matcher loaded", zap.Int("length", l.Len()))
 	}
 
-	if len(args.RuleSet) > 0 {
-		matcher, err := bp.M().NewRuleSetMatcher(args.RuleSet, true)
+	if len(args.RuleSet) > 0 || len(args.GeoIP) > 0 {
+		matcher, closer, err := bp.M().NewRuleSetGeoMatcher(args.RuleSet, nil, args.GeoIP, true)
 		if err != nil {
 			return nil, err
 		}
 		m.matcherGroup = append(m.matcherGroup, matcher)
+		if closer != nil {
+			m.closer = append(m.closer, closer)
+		}
 	}
 	return m, nil
 }

@@ -32,6 +32,7 @@ type GeoIP struct {
 	mu           sync.Mutex
 	closed       bool
 	current      atomic.Pointer[geoIPSnapshot]
+	matchers     map[*GeoIPMatcher]struct{}
 }
 
 type geoIPSnapshot struct {
@@ -136,8 +137,22 @@ func (g *GeoIP) Update(ctx context.Context) (err error) {
 	if err = ctx.Err(); err != nil {
 		return err
 	}
+	matchers := make(map[*GeoIPMatcher]*List, len(g.matchers))
+	for matcher := range g.matchers {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		list, parseErr := ParseV2rayIPDat(b, matcher.tags)
+		if parseErr != nil {
+			return fmt.Errorf("update geoip categories %q: %w", matcher.tags, parseErr)
+		}
+		matchers[matcher] = list
+	}
 	if err = g.persist(b); err != nil {
 		return err
+	}
+	for matcher, list := range matchers {
+		matcher.current.Store(list)
 	}
 	now := time.Now().UTC()
 	g.current.Store(&geoIPSnapshot{categories: categories, lastSuccess: &now})
@@ -148,6 +163,84 @@ func (g *GeoIP) Close() {
 	g.mu.Lock()
 	g.closed = true
 	g.mu.Unlock()
+}
+
+func normalizeGeoIPTags(tags []string) ([]string, error) {
+	seen := make(map[string]struct{})
+	out := make([]string, 0, len(tags))
+	for _, raw := range tags {
+		for _, part := range strings.Split(raw, ",") {
+			tag := strings.ToLower(strings.TrimSpace(part))
+			if tag == "" {
+				return nil, errors.New("geoip category is empty")
+			}
+			if _, ok := seen[tag]; ok {
+				continue
+			}
+			seen[tag] = struct{}{}
+			out = append(out, tag)
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("geoip requires at least one category")
+	}
+	return out, nil
+}
+
+func (g *GeoIP) NewMatcher(tags []string) (*GeoIPMatcher, error) {
+	normalized, err := normalizeGeoIPTags(tags)
+	if err != nil {
+		return nil, err
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return nil, errors.New("geoip updater is closed")
+	}
+	b, err := os.ReadFile(g.path)
+	if err != nil {
+		return nil, fmt.Errorf("load geoip %s: %w", g.path, err)
+	}
+	joined := strings.Join(normalized, ",")
+	list, err := ParseV2rayIPDat(b, joined)
+	if err != nil {
+		return nil, fmt.Errorf("load geoip categories %q: %w", joined, err)
+	}
+	matcher := &GeoIPMatcher{source: g, tags: joined}
+	matcher.current.Store(list)
+	if g.matchers == nil {
+		g.matchers = make(map[*GeoIPMatcher]struct{})
+	}
+	g.matchers[matcher] = struct{}{}
+	return matcher, nil
+}
+
+type GeoIPMatcher struct {
+	source  *GeoIP
+	tags    string
+	current atomic.Pointer[List]
+}
+
+func (m *GeoIPMatcher) Match(addr netip.Addr) (bool, error) {
+	list := m.current.Load()
+	if list == nil {
+		return false, errors.New("geoip matcher is not initialized")
+	}
+	return list.Match(addr)
+}
+
+func (m *GeoIPMatcher) Len() int {
+	if list := m.current.Load(); list != nil {
+		return list.Len()
+	}
+	return 0
+}
+
+func (m *GeoIPMatcher) Close() error {
+	m.source.mu.Lock()
+	delete(m.source.matchers, m)
+	m.source.mu.Unlock()
+	return nil
 }
 
 func geoIPURLAuthority(u *url.URL) string {

@@ -132,3 +132,22 @@ func LogicalAndMatcherGroup(ctx context.Context, qCtx *query_context.Context, mg
 	}
 	return true, nil
 }
+
+func LogicalOrMatcherGroup(ctx context.Context, qCtx *query_context.Context, mg []Matcher) (matched bool, err error) {
+	for _, matcher := range mg {
+		ok, err := matcher.Match(ctx, qCtx)
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+type OrMatcherGroup []Matcher
+
+func (g OrMatcherGroup) Match(ctx context.Context, qCtx *query_context.Context) (bool, error) {
+	return LogicalOrMatcherGroup(ctx, qCtx, g)
+}

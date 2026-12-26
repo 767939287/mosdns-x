@@ -25,7 +25,7 @@ geo-auto-update: true
 geo-update-interval: 24
 ```
 
-在 `query_matcher` 的 `args.domain` 或 `response_matcher` 的 `args.cname` 中加入 `"geosite:cn"`，并在原有流程中调用该匹配器。`geosite:分类@属性1@属性2` 要求同时具备两个属性；`geosite:!分类` 反转该项匹配。分类或带属性的结果为空时拒绝加载，更新失败则保留旧规则和旧文件。现有 `provider:` 引用不变。
+在 `query_matcher` 的 `args.domain` 或 `response_matcher` 的 `args.cname` 中加入 `"geosite:cn"`，并在原有流程中调用该匹配器。也可在 `query_matcher` 中使用独立的 `geosite` 列表（如 `geosite: [cn, ads]`，值与逗号分隔均可）匹配查询域名；`rule_set` 与 `geosite` 任一命中即可，它们整体再与 `qtype`、`client_ip` 等其他条件按 AND 匹配。响应侧 IP 匹配使用 `geoip`，不要配置顶层 `geosite`；CNAME 域名仍通过 `cname` 中的 `geosite:` 写法匹配。`geosite:分类@属性1@属性2` 要求同时具备两个属性；`geosite:!分类` 反转该项匹配。分类或带属性的结果为空时拒绝加载，更新失败则保留旧规则和旧文件。现有 `provider:` 引用不变。
 
 `data_providers` 中通过 `provider:标签` 引用的文本规则文件也支持单独写 `geosite:分类`、`geosite:分类@属性` 或 `geosite:!分类` 行，并可与现有规则混用。文本规则中 `full:` 为完整域名匹配，`domain:` 或省略前缀为域名及其子域名匹配，`keyword:` 为关键字匹配，`regexp:` 为正则匹配；`provider:标签:属性` 这种 V2 数据文件写法保持原有行为。
 
@@ -33,7 +33,7 @@ geo-update-interval: 24
 
 ### GeoIP 地址分类自动更新
 
-显式设置 `geoip-path` 或 `geox-url.geoip` 后启用 GeoIP 数据管理，默认路径为工作目录的 `geoip.dat`。自动更新与 GeoSite 共用 `geo-auto-update` 和 `geo-update-interval`（默认 24 小时）；启动时文件缺失且配置了下载源或自动更新会先下载再启动。`provider:geoip:cn` 等 V2 数据引用保持不变，`data_providers` 的 `auto_reload` 会重新加载替换后的文件。下载失败、校验失败或中断时保留旧数据和旧文件。
+显式设置 `geoip-path` 或 `geox-url.geoip` 后启用 GeoIP 数据管理，默认路径为工作目录的 `geoip.dat`。自动更新与 GeoSite 共用 `geo-auto-update` 和 `geo-update-interval`（默认 24 小时）；启动时文件缺失且配置了下载源或自动更新会先下载再启动。`response_matcher` 可直接使用 `args.geoip: [cn, private]`（值与逗号均可）匹配应答中的 A/AAAA 地址，自动更新后已加载的 `geoip` 匹配器会同步切换；未启用 GeoIP 数据时启动报错。`query_matcher` 不支持 `geoip`，查询侧 IP 条件请使用 `client_ip`。`provider:geoip:cn` 等 V2 数据引用保持不变，`data_providers` 的 `auto_reload` 会重新加载替换后的文件。下载失败、校验失败或中断时保留旧数据和旧文件。
 
 ```yaml
 geoip-path: geoip.dat
@@ -45,7 +45,7 @@ geox-url:
 
 ### DNS 规则集合（mihomo rule-providers）
 
-支持顶层 `rule-providers`，原有 `data_providers` 和 `provider:` 引用保持不变。规则集合在 `query_matcher` 或 `response_matcher` 中通过 `args.rule_set: [集合名]` 引用，不使用 mihomo 的代理策略和顶层 `rules`。同一 `rule_set` 列表内任意集合命中即可；与匹配器的其他条件之间仍为 AND。
+支持顶层 `rule-providers`，原有 `data_providers` 和 `provider:` 引用保持不变。规则集合在 `query_matcher` 或 `response_matcher` 中通过 `args.rule_set: [集合名]` 引用，不使用 mihomo 的代理策略和顶层 `rules`。同一 `rule_set` 列表内任意集合命中即可；查询侧 `rule_set`/`geosite`、响应侧 `rule_set`/`geoip` 之间任一命中即可，它们与匹配器的其他条件之间仍为 AND。
 
 也可在 `query_matcher` 的 `args.domain` 中写 `domain: ['provider:geosite:geolocation-cn', 'rule-set:ChinaDomain']`。两条域名规则任一命中即可，再与 `qtype`、`client_ip` 等其他字段按 AND 匹配。`domain` 内的 `rule-set:` 只检查查询域名，不检查 IP 或客户端地址；独立的 `args.rule_set` 行为不变。
 
@@ -66,7 +66,24 @@ plugins:
       rule_set: [google]
 ```
 
-`query_matcher` 使用查询域名及客户端 IP，不额外解析 IP；`response_matcher` 使用 Answer 中的 CNAME 目标、A/AAAA 地址及客户端 IP，没有响应时不匹配。完整 DNS 流程示例见 `scripts/rule-providers-example.yaml`。
+`query_matcher` 使用查询域名及客户端 IP，不额外解析 IP；`response_matcher` 使用 Answer 中的 CNAME 目标、A/AAAA 地址及客户端 IP，没有响应时不匹配。组合多个规则来源时，查询侧 `rule_set`/`geosite`、响应侧 `rule_set`/`geoip` 中任意一项命中即可，再与 `qtype`、`client_ip` 等其余条件按 AND 匹配：
+
+```yaml
+plugins:
+  - tag: split_query
+    type: query_matcher
+    args:
+      rule_set: [ChinaDomain]
+      geosite: [geolocation-cn, google-cn, private]
+      qtype: [1, 28]
+  - tag: split_response
+    type: response_matcher
+    args:
+      rule_set: [ChinaIp, ChinaIpV6, ChinaCompanyIp]
+      geoip: [cn]
+```
+
+完整 DNS 流程示例见 `scripts/rule-providers-example.yaml`。
 
 规则来源支持 `type: http`（`url`、`path`、`interval`、`header`）、`type: file`（`path`）和 `type: inline`（`payload`）。`interval` 单位为秒，0 表示不定时更新；file 来源设置正数也会轮询重载。HTTP 来源启动时尝试下载，失败时使用有效缓存；后续下载或解析失败保留旧规则和旧缓存，成功后原子替换，无需重启。省略 HTTP `path` 时使用 `rules/<URL 的 SHA-256>`，路径限制在 `-d` 工作目录内，启动时拒绝符号链接路径；不同集合不能共用缓存文件。集合名称不区分大小写。
 

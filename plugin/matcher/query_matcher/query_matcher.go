@@ -71,6 +71,8 @@ type Args struct {
 	QType    []int    `yaml:"qtype"`
 	QClass   []int    `yaml:"qclass"`
 	RuleSet  []string `yaml:"rule_set"`
+	Geosite  []string `yaml:"geosite"`
+	GeoIP    []string `yaml:"geoip"`
 	// TODO: Add PTR matcher.
 }
 
@@ -84,6 +86,13 @@ type queryMatcher struct {
 
 func (m *queryMatcher) Match(ctx context.Context, qCtx *query_context.Context) (matched bool, err error) {
 	return executable_seq.LogicalAndMatcherGroup(ctx, qCtx, m.matcherGroup)
+}
+
+func (m *queryMatcher) Close() error {
+	for _, closer := range m.closer {
+		_ = closer.Close()
+	}
+	return nil
 }
 
 func Init(bp *coremain.BP, args interface{}) (p coremain.Plugin, err error) {
@@ -141,12 +150,15 @@ func newQueryMatcher(bp *coremain.BP, args *Args) (m *queryMatcher, err error) {
 		m.closer = append(m.closer, mg)
 		bp.L().Info("domain matcher loaded", zap.Int("length", mg.Len()))
 	}
-	if len(args.RuleSet) > 0 {
-		matcher, err := bp.M().NewRuleSetMatcher(args.RuleSet, false)
+	if len(args.RuleSet) > 0 || len(args.Geosite) > 0 || len(args.GeoIP) > 0 {
+		matcher, closer, err := bp.M().NewRuleSetGeoMatcher(args.RuleSet, args.Geosite, args.GeoIP, false)
 		if err != nil {
 			return nil, err
 		}
 		m.matcherGroup = append(m.matcherGroup, matcher)
+		if closer != nil {
+			m.closer = append(m.closer, closer)
+		}
 	}
 	if len(args.QType) > 0 {
 		elemMatcher := elem.NewIntMatcher(args.QType)
