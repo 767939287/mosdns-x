@@ -2,6 +2,11 @@ name: Release mosdns-x
 
 on:
   workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag (default: vYY.MM.DD)"
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -33,11 +38,13 @@ jobs:
 
       - name: Build
         run: |
-          echo "TAG_NAME=v$(date +'%y.%m.%d')" >> "$GITHUB_ENV"
+          TAG_NAME="${RELEASE_TAG:-v$(date +'%y.%m.%d')}"
+          echo "TAG_NAME=${TAG_NAME}" >> "$GITHUB_ENV"
           python ./release.py
         env:
           CGO_ENABLED: '0'
           TZ: Asia/Hong_Kong
+          RELEASE_TAG: ${{ inputs.tag_name }}
 
       - name: Publish
         uses: softprops/action-gh-release@v1
